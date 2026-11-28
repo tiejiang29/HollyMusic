@@ -652,6 +652,42 @@ describe('候选流并发波', () => {
     expect(results.map(item => item.platform)).toEqual(['wy'])
   })
 
+  it('延时兜底：严格按 TX 取址 → 同款搜索 → WY 取址 的顺序执行', async () => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const wyInfo = { ...musicInfo, source: 'wy', songmid: 'wy-1' } as never
+    const events: string[] = []
+    vi.mocked(findAlternativesForPlatforms).mockImplementation(async () => {
+      events.push('search')
+      return [{ musicInfo: wyInfo, source: 'wy', intervalMatched: true }]
+    })
+    const manager = managerWith(
+      [
+        fakeSource('腾讯源', async () => {
+          events.push('tx')
+          throw new Error('播放地址解析失败')
+        }, 'tx'),
+        fakeSource('网易源', async () => {
+          events.push('wy')
+          return 'https://example.com/wy.flac'
+        }, 'wy'),
+      ],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [
+        { sourceName: '腾讯源', platform: 'tx' },
+        { sourceName: '网易源', platform: 'wy' },
+      ],
+      crossPlatformMode: 'fallback',
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+
+    expect(events).toEqual(['tx', 'search', 'wy'])
+    expect(results.map(item => item.platform)).toEqual(['wy'])
+  })
+
   it('同时竞价：显式 parallel 时先解析跨平台同款，再统一分波', async () => {
     const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
     const wyInfo = { ...musicInfo, source: 'wy', songmid: 'wy-1' } as never
