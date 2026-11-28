@@ -14,8 +14,8 @@ import { getSearchSources } from '@/lib/search-config'
 import { logger } from '@/lib/logger'
 import type { MusicInfo, SourceType } from '@/lib/types/music'
 
-/** 换源尝试的平台顺序（与平台普遍可用性排序一致） */
-const TOGGLE_SOURCE_ORDER: SourceType[] = ['wy', 'tx', 'kw', 'kg', 'mg']
+/** 换源候选的同分平台顺序；网易刻意排最后，优先使用其它平台 */
+const TOGGLE_SOURCE_ORDER: SourceType[] = ['tx', 'kw', 'kg', 'mg', 'wy']
 
 /** 时长容差（秒）：同名翻唱/Live 常有 ±几秒差异，超太多视为不同版本 */
 const INTERVAL_TOLERANCE_SECONDS = 4

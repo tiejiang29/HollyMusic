@@ -66,8 +66,19 @@ describe('findAlternatives 本地优先', () => {
     expect(findManyMock).toHaveBeenCalledTimes(1)
     expect(searchMock).not.toHaveBeenCalled()
     expect(origin).toBe('local')
-    expect(candidates.map(c => c.source)).toEqual(['wy', 'tx'])
+    expect(candidates.map(c => c.source)).toEqual(['tx', 'wy'])
     expect(candidates[0].musicInfo.name).toBe('晴天')
+  })
+
+  it('同时长候选按腾讯→酷我→酷狗→咪咕→网易排序，网易排最后', async () => {
+    findManyMock.mockResolvedValue([
+      row({ source: 'wy', songmid: 'wy-1', data: JSON.stringify(mi({ source: 'wy', songmid: 'wy-1' })) }),
+      row({ source: 'mg', songmid: 'mg-1', data: JSON.stringify(mi({ source: 'mg', songmid: 'mg-1' })) }),
+      row({ source: 'kg', songmid: 'kg-1', data: JSON.stringify(mi({ source: 'kg', songmid: 'kg-1' })) }),
+      row({ source: 'kw', songmid: 'kw-1', data: JSON.stringify(mi({ source: 'kw', songmid: 'kw-1' })) }),
+    ])
+    const { candidates } = await findAlternatives(mi({ source: 'tx', songmid: 'tx-1' }))
+    expect(candidates.map(c => c.source)).toEqual(['kw', 'kg', 'mg', 'wy'])
   })
 
   it('库内无副本时回退上游搜索', async () => {
@@ -90,12 +101,12 @@ describe('findAlternatives 本地优先', () => {
 
   it('上游搜索到候选时 origin 为 upstream', async () => {
     findManyMock.mockResolvedValue([])
-    searchMock.mockResolvedValueOnce({
-      list: [mi({ source: 'wy', songmid: 'wy-9' })],
-    })
+    searchMock.mockImplementation(async (platform: string) => ({
+      list: [mi({ source: platform, songmid: `${platform}-9` })],
+    }))
     const { candidates, origin } = await findAlternatives(mi())
     expect(origin).toBe('upstream')
-    expect(candidates.map(c => c.source)).toEqual(['wy'])
+    expect(candidates.map(c => c.source)).toEqual(['tx', 'kg', 'mg', 'wy'])
     expect(candidates[0].intervalMatched).toBe(true)
   })
 
@@ -134,7 +145,7 @@ describe('findAlternativesForPlatforms 复合源成员解析', () => {
     }))
 
     const candidates = await findAlternativesForPlatforms(mi(), ['wy', 'kg'])
-    expect(candidates.map(item => item.source)).toEqual(['wy', 'kg'])
+    expect(candidates.map(item => item.source)).toEqual(['kg', 'wy'])
     expect(searchMock).toHaveBeenCalledTimes(1)
     expect(searchMock.mock.calls[0][0]).toBe('kg')
   })
