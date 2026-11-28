@@ -182,21 +182,30 @@ export function _setRunnerClientForTest(runner: RunnerClientLike | null): void {
  * - SOURCE_RUNNER_MODE=inline：与运行时一致在主进程 vm 沙箱内执行
  * - 成功 → { ok: true, sourceInfo }；失败 → { ok: false, error }
  */
+function validateSourceInfo(sourceInfo: unknown): ScriptValidationResult {
+  const invalid = (): ScriptValidationResult => ({
+    ok: false,
+    error: '脚本未声明可用的音源平台（sources 为空或格式不正确）',
+  })
+  if (!sourceInfo || typeof sourceInfo !== 'object' || Array.isArray(sourceInfo)) return invalid()
+  const sources = (sourceInfo as Record<string, unknown>).sources
+  if (!sources || typeof sources !== 'object' || Array.isArray(sources) || Object.keys(sources).length === 0) return invalid()
+  return { ok: true, sourceInfo: sourceInfo as Record<string, unknown> }
+}
+
 export async function validateScriptContent(scriptContent: string): Promise<ScriptValidationResult> {
   const runner = runnerClientOverride ?? getSourceRunnerClient()
 
   if (runner.mode !== 'inline') {
-    return runner.validateScript(scriptContent, SUBSCRIPTION_REQUEST_TIMEOUT_MS)
+    const result = await runner.validateScript(scriptContent, SUBSCRIPTION_REQUEST_TIMEOUT_MS)
+    return result.ok ? validateSourceInfo(result.sourceInfo) : result
   }
 
   try {
     const Ctor = await getSimulatorCtor()
     const sim = new Ctor()
     await sim.executeScript(scriptContent)
-    return {
-      ok: true,
-      sourceInfo: sim.sourceInfo,
-    }
+    return validateSourceInfo(sim.sourceInfo)
   } catch (e) {
     return {
       ok: false,

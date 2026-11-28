@@ -132,7 +132,7 @@ API 路由层（app/api/**）        —— 参数校验、鉴权、响应包装
 
 ### 4.2 音源系统（核心）
 
-**音源脚本**：一个音源 = 一个洛雪 JS 脚本，声明自己支持的平台（kw/tx/mg/wy/kg）、音质（128k/320k/flac/flac24bit）和 actions（musicUrl/getLyric/getPic）。脚本运行在一个**常驻 runner 子进程**里，宿主通过 IPC 调用（`slot.create` / `slot.load` / `slot.call`），脚本崩溃由熔断器自动重启。
+**音源脚本**：一个音源 = 一个洛雪 JS 脚本，声明自己支持的平台（kw/tx/mg/wy/kg）、音质（128k/320k/flac/flac24bit）和 actions（musicUrl/getLyric/getPic）。脚本运行在一个**常驻 runner 子进程**里，宿主通过 IPC 调用（`slot.create` / `slot.load` / `slot.call`），脚本崩溃由熔断器自动重启。上传与订阅导入前都会在一次性沙箱里执行脚本，并要求 `inited.sources` 是非空对象；旧式 `inited.source`、空 `sources` 或格式不符会直接返回 `SCRIPT_INVALID`，不落盘、不写配置，避免随后运行时的 `Object.keys(undefined)` 把整个音源列表拖成 500。
 
 **后端 lane 追踪与负缓存（2026-11-25 新增）**：`lib/music-core/backend-registry.js` 把脚本每次 `lx.request` 归一到 `endpoint（host+path，剥 query）+ keyHash（凭据哈希）`，用 `AsyncLocalStorage` 绑定到当前 `平台×歌曲×音质×源名` 调用；`getMusicUrlWithTrace` 经 runner IPC 回传实际用过的 lane，原始 key 不进入 trace/日志。完全相同的在途请求（method+URL+headers+body）共用一次网络调用，各订阅者拿到独立响应包装，取消只解绑不中断共享请求。audio-serve 只在**高置信度假载荷/试听片段**被拒时，把对应 lane 在 `平台×歌曲×音质` 范围内拉黑 5 分钟；普通 HTTP/网络错误不触发 lane 负缓存，同接口不同 key 互不连坐。旧 `getMusicUrl` 返回值与行为不变。
 
