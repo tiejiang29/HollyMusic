@@ -679,28 +679,32 @@ export class MusicSourceManager {
 
     const buildTargets = (
       members: readonly CompositeMember[],
-      alternatives: Map<SourceType, MusicInfo>,
+      alternatives: Map<SourceType, MusicInfo[]>,
     ): CandidateTarget[] => {
       const targets: CandidateTarget[] = []
       for (const member of members) {
         const instance = this.instances.find(item => item.initialized && item.config.name === member.sourceName)
         if (!instance) continue
         if (member.platform === musicInfo.source && opts.excludeProviders?.has(instance.config.name)) continue
-        const targetInfo = member.platform === musicInfo.source ? musicInfo : alternatives.get(member.platform)
-        if (!targetInfo) continue
         if (this.eligibleFor([instance], member.platform).length === 0) continue
-        targets.push({ instance, musicInfo: targetInfo })
+        const supportsQuality = instance.sourceInfo?.sources[member.platform]?.qualitys.includes(requestedQuality) === true
+        if (!supportsQuality) continue
+        const targetInfos = member.platform === musicInfo.source ? [musicInfo] : alternatives.get(member.platform) || []
+        for (const targetInfo of targetInfos) {
+          if (!targetInfo._types?.[requestedQuality]) continue
+          targets.push({ instance, musicInfo: targetInfo })
+        }
       }
       return targets
     }
 
     const resolveCrossTargets = async (members: readonly CompositeMember[]): Promise<{
       targets: CandidateTarget[]
-      alternatives: Map<SourceType, MusicInfo>
+      alternatives: Map<SourceType, MusicInfo[]>
     }> => {
       const crossPlatforms = [...new Set(members.map(member => member.platform))]
       if (crossPlatforms.length === 0 || Date.now() >= deadline) return { targets: [], alternatives: new Map() }
-      const alternatives = new Map<SourceType, MusicInfo>()
+      const alternatives = new Map<SourceType, MusicInfo[]>()
       try {
         const candidates = await this.withTimeout(
           findAlternativesForPlatforms(musicInfo, crossPlatforms),
@@ -708,7 +712,9 @@ export class MusicSourceManager {
           '跨平台同款搜索超时',
         )
         for (const candidate of candidates) {
-          if (!alternatives.has(candidate.source)) alternatives.set(candidate.source, candidate.musicInfo)
+          const list = alternatives.get(candidate.source) || []
+          list.push(candidate.musicInfo)
+          alternatives.set(candidate.source, list)
         }
       } catch (error) {
         logger.warn('[composite] 跨平台同款搜索失败，继续使用原平台成员:', error)
