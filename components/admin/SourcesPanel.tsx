@@ -205,6 +205,11 @@ export function adviceRowText(item: Pick<SourceAdvice, 'source' | 'action' | 'ev
   return `${item.source} · ${item.action}｜${item.evidence}`
 }
 
+export function adviceSelectionAfterToggleAll(picked: string[], suggestions: SourceAdvice[]): string[] {
+  const ids = suggestions.map(item => item.id)
+  return ids.length > 0 && ids.every(id => picked.includes(id)) ? [] : ids
+}
+
 export function SourcesPanel() {
   const [sources, setSources] = useState<AdminSource[]>([])
   const [loading, setLoading] = useState(true)
@@ -263,6 +268,13 @@ export function SourcesPanel() {
   const toggleAdvice = (id: string) => {
     setAdvicePicked(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
   }
+
+  const toggleAllAdvice = () => {
+    setAdvicePicked(prev => adviceSelectionAfterToggleAll(prev, advice?.suggestions ?? []))
+  }
+
+  const allAdviceSelected = !!advice && advice.suggestions.length > 0
+    && advice.suggestions.every(item => advicePicked.includes(item.id))
 
   const handleApplyAdvice = async () => {
     const picked = advicePicked.slice()
@@ -498,6 +510,16 @@ export function SourcesPanel() {
               </span>
             </div>
             <div className="flex items-center gap-2">
+              <label className="flex cursor-pointer items-center gap-1 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  className="align-middle"
+                  checked={allAdviceSelected}
+                  disabled={applyingAdvice || !advice.suggestions.length}
+                  onChange={toggleAllAdvice}
+                />
+                全选
+              </label>
               {advice.canUndo && (
                 <button
                   onClick={handleUndoAdvice}
@@ -538,9 +560,6 @@ export function SourcesPanel() {
           </div>
         </div>
       )}
-
-      <CompositeSourcePanel sources={sources} />
-      <ApiCatalogPanel />
 
       {loading ? (
         <LoadingSkeleton count={5} />
@@ -665,6 +684,9 @@ export function SourcesPanel() {
           </table>
         </div>
       )}
+
+      <CompositeSourcePanel sources={sources} />
+      <ApiCatalogPanel />
 
       {dialog && (
         <SourceDialog

@@ -256,6 +256,11 @@ apply（`music-sources.json` 只有一个原子写入者）。门槛**不对称*
 重算，客户端挂着旧页面也写不进旧值），写前把配置原文存进 `AppSetting['source_advice_undo']`，
 撤销按字节还原，快照只留最近一份。
 
+音源管理页的交互顺序固定为「周测建议 → 音源列表 → 复合源 → 运行时接口目录」：建议卡支持全选，
+但全选只改变勾选，固化仍要二次确认。音源发现页的「停更仓体检」默认折叠；候选区的「清空候选」
+会先确认，服务端 `{action:'clear'}` 只在没有发现/判级任务运行时执行，删除全部 `SourceCandidate`
+（包括已导入记录），已安装的音源、脚本与 `music-sources.json` 不受影响。
+
 **tx（QQ音乐）搜索要走 `zzc` 签名（2026-10-08）**：老的 `musicu.fcg` 对匿名请求已经不给结果——
 `DoSearchForQQMusicLite` 回子包 `code=2001/500003`，换 `Desktop/Mobile`、换 `ct=11/24`、补 `uin/guid`
 共 12 种组合全是 0 条（`code=0` 的那些是 `meta.estimate_sum>0` 而 `sum=0`，即引擎认得这个词、结果被压着

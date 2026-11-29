@@ -9,6 +9,7 @@
  *                                   { action:'probe', id, force? } 起一次判级（force=「仍然判级」，只放过静态分不够但像载荷的）；{ action:'probe-batch' } 批量判级（一批≤50）；
  *                                   { action:'stop' } 请求停止；
  *                                   { action:'prune' } 清理已移除仓的候选；
+ *                                   { action:'clear' } 清空全部候选（不删已安装音源）；
  *                                   { action:'dismiss'|'import', id, force? } 剔除 / 导入成音源
  * PUT  /api/admin/source-discovery  改配置：{ enabled, repos, maxCandidatesPerRepo, maxDownloadsPerRound, preferLatestRelease, githubToken?, clearToken? }
  *
@@ -22,6 +23,7 @@ import { maskSecret } from '@/lib/services/app-setting'
 import {
   SourceDiscoveryError,
   auditRepoFreshness,
+  clearDiscoveryCandidates,
   clearDiscoveryToken,
   countCandidates,
   discoveryStatus,
@@ -104,6 +106,10 @@ export async function POST(request: NextRequest) {
     if (action === 'prune') {
       // 清掉"已从扫描列表里移除的仓"留下的候选行（已导入的保留），删多少由服务层算
       return createSuccessResponse(await pruneOrphanCandidates())
+    }
+
+    if (action === 'clear') {
+      return createSuccessResponse(await clearDiscoveryCandidates())
     }
 
     if (action === 'probe') {

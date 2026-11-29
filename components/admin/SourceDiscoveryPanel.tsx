@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  clearDiscoveryCandidates,
   dismissDiscoveryCandidate,
   getDiscovery,
   importDiscoveryCandidate,
@@ -32,7 +33,7 @@ import {
 } from '@/lib/api/admin-source-discovery'
 import { LoadingSkeleton } from '@/components/shared/LoadingSkeleton'
 import { EmptyState } from '@/components/shared/EmptyState'
-import { Radar, RefreshCw, Loader2, Ban, KeyRound, Trash2, Link2, CheckCircle2, Download, Layers, Square, ListChecks, Search, Save, CalendarClock, Eraser } from 'lucide-react'
+import { Radar, RefreshCw, Loader2, Ban, KeyRound, Trash2, Link2, CheckCircle2, Download, Layers, Square, ListChecks, Search, Save, CalendarClock, Eraser, ChevronDown } from 'lucide-react'
 import { copyAddress } from '@/lib/utils/clipboard'
 
 const FILTERS = [
@@ -295,6 +296,7 @@ export function SourceDiscoveryPanel() {
   const [scanOnlyAdded, setScanOnlyAdded] = useState(true)
   const [searchNote, setSearchNote] = useState<string | null>(null)
   const [freshnessDays, setFreshnessDays] = useState('365')
+  const [freshnessOpen, setFreshnessOpen] = useState(false)
   const [freshnessReport, setFreshnessReport] = useState<RepoFreshnessReport | null>(null)
   const [freshnessPicked, setFreshnessPicked] = useState<string[]>([])
   const [checkingFresh, setCheckingFresh] = useState(false)
@@ -312,6 +314,7 @@ export function SourceDiscoveryPanel() {
   // force 是"管理员对着红灯坚持要装"那一档，不该一次点击就能触发。
   const [forceConfirmId, setForceConfirmId] = useState<number | null>(null)
   const [pruning, setPruning] = useState(false)
+  const [clearing, setClearing] = useState(false)
   const [importNote, setImportNote] = useState<string | null>(null)
   // 面板跑在明文 HTTP 上（NAS 局域网），非安全上下文里 navigator.clipboard 直接不存在，
   // 所以必须能降级成"手动选中"，否则这个按钮在真实环境是死的
@@ -584,6 +587,29 @@ export function SourceDiscoveryPanel() {
     }
   }
 
+  const handleClearCandidates = async () => {
+    const total = Object.values(counts).reduce((sum, count) => sum + count, 0)
+    if (!total) return
+    const lineBreak = String.fromCharCode(10)
+    if (!confirm(`确定清空全部 ${total} 条发现候选？${lineBreak}`
+      + `包括「已导入」记录；已安装的音源、脚本与配置不会删除。${lineBreak}`
+      + '这一步不可撤销，重新发现会按新候选收录。')) return
+    setClearing(true)
+    try {
+      const result = await clearDiscoveryCandidates()
+      setCandidates([])
+      setCounts({})
+      setFreshnessReport(null)
+      setFreshnessPicked([])
+      setImportNote(`已清空 ${result.cleared} 条发现候选；已安装音源未改动`)
+      await reload()
+    } catch (e) {
+      alert(e instanceof Error ? e.message : '清空失败')
+    } finally {
+      setClearing(false)
+    }
+  }
+
   const handleCopy = async (rawUrl: string, id: number) => {
     const result = await copyAddress(rawUrl, navigator.clipboard)
     if (result === 'copied') {
@@ -667,6 +693,8 @@ export function SourceDiscoveryPanel() {
 
   const typedRepos = reposText.split(/[\n,，]/).map(line => line.trim()).filter(Boolean)
   const pickedNew = (searchResult?.items ?? []).filter(item => searchPicked.includes(item.repo) && !item.alreadyListed)
+  const candidateTotal = Object.values(counts).reduce((sum, count) => sum + count, 0)
+  const discoveryBusy = Boolean(status?.running || status?.draining || status?.probeBatch?.running || status?.probingId != null)
 
   return (
     <div>
@@ -1014,11 +1042,21 @@ export function SourceDiscoveryPanel() {
             ) : null}
           </div>
 
-          <div className="mb-6 rounded-lg border border-border p-4">
-            <div className="mb-1 flex items-center gap-2 text-sm font-medium">
-              <CalendarClock className="h-4 w-4 text-primary" />
-              停更仓体检
-            </div>
+          <div className="mb-6 rounded-lg border border-border">
+            <button
+              type="button"
+              onClick={() => setFreshnessOpen(open => !open)}
+              aria-expanded={freshnessOpen}
+              className="flex w-full items-center justify-between gap-2 p-4 text-left"
+            >
+              <span className="flex items-center gap-2 text-sm font-medium">
+                <CalendarClock className="h-4 w-4 text-primary" />
+                停更仓体检
+              </span>
+              <ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${freshnessOpen ? 'rotate-180' : ''}`} />
+            </button>
+            {freshnessOpen ? (
+              <div className="px-4 pb-4">
             <p className="mb-3 text-xs text-muted-foreground">
               逐个读清单里仓库的 <code className="font-mono">pushed_at</code>（GitHub 仓库接口，一次一个仓，
               吃的是爬树那档 core 额度，起手的配额预检不够会直接告诉你差多少）。
@@ -1130,6 +1168,8 @@ export function SourceDiscoveryPanel() {
                 ) : null}
               </>
             ) : null}
+              </div>
+            ) : null}
           </div>
 
           {status?.running ? (
@@ -1195,17 +1235,28 @@ export function SourceDiscoveryPanel() {
             </div>
           ) : null}
 
-          <div className="mb-3 flex flex-wrap gap-1">
-            {FILTERS.map(item => (
-              <button
-                key={item.key}
-                onClick={() => { setFilter(item); setForceConfirmId(null) }}
-                className={`rounded-full px-3 py-1.5 text-xs font-medium ${filter.key === item.key ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent'}`}
-              >
-                {item.label}
-                <span className="ml-1 opacity-70">{countOf(item.verdict, item.state)}</span>
-              </button>
-            ))}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1">
+              {FILTERS.map(item => (
+                <button
+                  key={item.key}
+                  onClick={() => { setFilter(item); setForceConfirmId(null) }}
+                  className={`rounded-full px-3 py-1.5 text-xs font-medium ${filter.key === item.key ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent'}`}
+                >
+                  {item.label}
+                  <span className="ml-1 opacity-70">{countOf(item.verdict, item.state)}</span>
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => { void handleClearCandidates() }}
+              disabled={clearing || discoveryBusy || candidateTotal === 0}
+              title={discoveryBusy ? '先停止当前发现或判级任务，等它结束再清空' : '清空全部发现候选；已安装音源不会删除'}
+              className="flex items-center gap-1 rounded px-2 py-1 text-xs text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {clearing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              清空候选{candidateTotal ? `（${candidateTotal}）` : ''}
+            </button>
           </div>
 
           {importNote ? (
