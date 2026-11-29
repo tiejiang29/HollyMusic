@@ -171,7 +171,34 @@ export async function getMusicInfoRowIdsByUids(uids: readonly string[]): Promise
 export async function resolveMusicInfoById(id: string): Promise<MusicInfo | null> {
   const parsed = splitSongId(id)
   if (!parsed) return null
-  return getMusicInfo(parsed[0], parsed[1])
+  const musicInfo = await getMusicInfo(parsed[0], parsed[1])
+  if (!musicInfo || musicInfo.source !== 'kw') return musicInfo
+  // 酷我榜单接口对大量歌曲返回占位值 353；新数据已归一为空，两者都按不可信处理。
+  if (intervalToSeconds(musicInfo.interval) !== 353 && musicInfo.interval !== '') return musicInfo
+
+  const identity = songIdentity(musicInfo)
+  if (identity === '|') return { ...musicInfo, interval: '' }
+  const rows = await prisma.musicInfo.findMany({
+    where: {
+      identity,
+      source: { not: 'kw' },
+      durationSeconds: { not: null },
+    },
+    select: { durationSeconds: true },
+    take: 20,
+  })
+  const durations = rows
+    .map(row => row.durationSeconds)
+    .filter((value): value is number => typeof value === 'number' && value >= 120 && value <= 900 && value !== 353)
+    .sort((a, b) => a - b)
+  if (durations.length === 0) return { ...musicInfo, interval: '' }
+
+  const middle = Math.floor(durations.length / 2)
+  const median = durations.length % 2 === 0
+    ? Math.round((durations[middle - 1] + durations[middle]) / 2)
+    : durations[middle]
+  logger.debug('[db] 酷我 353 占位时长已用跨平台共识替换', { id, median })
+  return { ...musicInfo, interval: String(median) }
 }
 
 export async function getFirstMusicInfoByAlbumId(albumId: string): Promise<MusicInfo | null> {

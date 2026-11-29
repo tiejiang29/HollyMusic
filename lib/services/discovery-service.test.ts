@@ -14,9 +14,21 @@ vi.mock('@/lib/logger', () => ({ logger: { debug: vi.fn(), info: vi.fn(), warn: 
 // kw 标签树走原生 http 模块（绕开 undici fetch），测试中替换为受控 mock
 vi.mock('./upstream-http', () => ({ nativeGetJson, httpsPostForm: vi.fn() }))
 
-const { getPlaylistTags, getRecommendedPlaylists, getRecommendedPlaylistDetail, getPlaylistGroups, PlaylistUnavailableError } = await import('./discovery-service')
+const { getPlaylistTags, getRecommendedPlaylists, getRecommendedPlaylistDetail, getPlaylistGroups, PlaylistUnavailableError, toKwMusicInfo } = await import('./discovery-service')
 // wy 列表走原生 https（绕开 undici fetch），要统计它的调用次数必须拿这个导出的 mock
 const { httpsPostForm } = await import('./upstream-http')
+
+describe('toKwMusicInfo 时长占位值', () => {
+  it('榜单接口的 353 写成未知，不再污染 durationSeconds', () => {
+    const result = toKwMusicInfo({ id: 440613, name: '稻香', artist: '周杰伦', duration: '353', formats: 'MP3128|MP3H' })
+    expect(result?.interval).toBe('')
+  })
+
+  it('歌单接口给出的正常时长原样保留', () => {
+    const result = toKwMusicInfo({ id: 440613, name: '稻香', artist: '周杰伦', duration: '223', formats: 'MP3128|MP3H' })
+    expect(result?.interval).toBe('223')
+  })
+})
 
 describe('getRecommendedPlaylistDetail', () => {
   afterEach(() => {

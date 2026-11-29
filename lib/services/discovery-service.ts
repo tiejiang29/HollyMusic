@@ -286,6 +286,8 @@ export function toKwMusicInfo(raw: {
   add('320k', /MP3H|ZPGA501/.test(formats))
   add('flac', /ALFLAC|ZPGA714/.test(formats))
   if (types.length === 0) add('128k', true)
+  // 酷我榜单接口常用 353 作占位值，真实时长交给跨平台共识或文件头纠正。
+  const duration = String(raw.duration || 0)
   return {
     name: raw.name,
     singer: raw.artist || '未知歌手',
@@ -293,7 +295,7 @@ export function toKwMusicInfo(raw: {
     songmid: String(raw.id),
     albumId: raw.albumid ? String(raw.albumid) : '',
     albumName: raw.album || '',
-    interval: String(raw.duration || 0),
+    interval: duration === '353' ? '' : duration,
     img: normalizeCover(raw.pic),
     types,
     _types: qualityMap,

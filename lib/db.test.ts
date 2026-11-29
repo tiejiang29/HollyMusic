@@ -13,7 +13,7 @@ vi.mock('./generated/prisma', () => ({
   },
   Prisma: {},
 }))
-vi.mock('./logger', () => ({ logger: { error: vi.fn(), warn: vi.fn() } }))
+vi.mock('./logger', () => ({ logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } }))
 
 const { upsertMusicInfo, getMusicInfo, getMusicInfoMapByIds, getMusicInfoRowIdsByUids, resolveMusicInfoById, mergeMusicInfoPreserving, computeChecksum, intervalToSeconds } = await import('./db')
 
@@ -88,6 +88,57 @@ describe('getMusicInfo 读库边界归一化', () => {
       data: JSON.stringify({ source: 'kw', songmid: 'b', types: [{ type: '320k', size: '7MB' }] }),
     })
     expect((await getMusicInfo('kw', 'b'))?.types).toEqual([{ type: '320k', size: '7MB' }])
+  })
+})
+
+describe('resolveMusicInfoById：酷我 353 占位时长', () => {
+  beforeEach(() => {
+    findUnique.mockReset()
+    findMany.mockReset()
+  })
+
+  it('用同 identity 非酷我时长中位数替换 353', async () => {
+    findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...musicInfo, interval: '353' }) })
+    findMany.mockResolvedValueOnce([
+      { durationSeconds: 240 },
+      { durationSeconds: 241 },
+      { durationSeconds: 239 },
+    ])
+
+    const result = await resolveMusicInfoById('kw-123')
+
+    expect(result?.interval).toBe('240')
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        identity: '测试歌曲|测试歌手',
+        source: { not: 'kw' },
+        durationSeconds: { not: null },
+      }),
+    }))
+  })
+
+  it('新入库已归一为空的酷我时长同样走跨平台共识', async () => {
+    findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...musicInfo, interval: '' }) })
+    findMany.mockResolvedValueOnce([{ durationSeconds: 240 }, { durationSeconds: 241 }])
+
+    await expect(resolveMusicInfoById('kw-123')).resolves.toMatchObject({ interval: '241' })
+  })
+
+  it('没有跨平台共识时把 353 降级为未知，不拿脏值卡完整性闸门', async () => {
+    findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...musicInfo, interval: '353' }) })
+    findMany.mockResolvedValueOnce([])
+
+    await expect(resolveMusicInfoById('kw-123')).resolves.toMatchObject({ interval: '' })
+  })
+
+  it('非酷我或正常酷我时长不触发额外查询', async () => {
+    findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...richRow, interval: '353' }) })
+    expect((await resolveMusicInfoById('tx-002NmjQb'))?.interval).toBe('353')
+    expect(findMany).not.toHaveBeenCalled()
+
+    findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...musicInfo, interval: '223' }) })
+    expect((await resolveMusicInfoById('kw-123'))?.interval).toBe('223')
+    expect(findMany).not.toHaveBeenCalled()
   })
 })
 
