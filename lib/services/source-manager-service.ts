@@ -22,6 +22,7 @@ import { sourceHealth, type SourceHealthView } from '@/lib/server/source-health'
 import { sanitizeFilename } from '@/lib/server/download-utils'
 import type { MusicSourcesConfig, SourceConfig } from '@/lib/types/music'
 import { musicSourceManager } from '@/lib/music-source-manager'
+import { removeCompositeMembersForSource } from '@/lib/services/composite-source'
 
 const CONFIG_PATH = path.resolve(process.cwd(), 'config/music-sources.json')
 const SCRIPTS_DIR = path.resolve(process.cwd(), 'custom-sources')
@@ -678,8 +679,15 @@ export async function removeSource(sourcePath: string): Promise<void> {
   const idx = config.sources.findIndex(s => s.path === sourcePath)
   if (idx < 0) throw new Error(`找不到源配置: ${sourcePath}`)
 
+  const removedSource = config.sources[idx]
+  const sourceName = removedSource.name || removedSource.path
   config.sources.splice(idx, 1)
   await writeConfig(config)
+  try {
+    await removeCompositeMembersForSource(sourceName)
+  } catch (error) {
+    logger.warn('[source-manager-service] 删源后清理复合成员失败:', error)
+  }
   await notifyReload()
 
   // 删除关联脚本文件
@@ -722,7 +730,16 @@ export async function replaceSourceEntry(opts: { newPath: string; oldPath: strin
     }
     return
   }
+  const oldName = config.sources.find(source => source.path === opts.oldPath)?.name || opts.oldPath
+  const newName = replaced.find(source => source.path === opts.newPath)?.name || opts.newPath
   await writeConfig({ ...config, sources: replaced })
+  if (oldName !== newName) {
+    try {
+      await removeCompositeMembersForSource(oldName)
+    } catch (error) {
+      logger.warn('[source-manager-service] 同名替换后清理旧复合成员失败:', error)
+    }
+  }
   await notifyReload()
   await deleteScript(opts.oldPath)
   logger.info(`[source-manager-service] 同名替换：${opts.oldPath} → ${opts.newPath}`)

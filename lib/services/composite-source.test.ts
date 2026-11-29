@@ -23,6 +23,7 @@ const {
   getCompositeSettings,
   normalizeCompositeMembers,
   normalizeCompositeSettings,
+  removeCompositeMembersForSource,
   saveCompositeSettings,
 } = await import('./composite-source')
 
@@ -66,6 +67,45 @@ describe('复合源配置归一化', () => {
     expect(normalizeCompositeSettings().crossPlatformMode).toBe('fallback')
     expect(normalizeCompositeSettings({ crossPlatformMode: 'parallel' }).crossPlatformMode).toBe('parallel')
     expect(normalizeCompositeSettings({ crossPlatformMode: 'unknown' as never }).crossPlatformMode).toBe('fallback')
+  })
+})
+
+describe('删除音源后清理复合成员', () => {
+  it('移除该源在所有平台的成员，其他源与参数不变', async () => {
+    store.set(COMPOSITE_SETTING_KEY, JSON.stringify({
+      enabled: true,
+      width: 6,
+      members: [
+        { sourceName: '源A', platform: 'tx' },
+        { sourceName: '源A', platform: 'wy' },
+        { sourceName: 'custom-sources/b.js', platform: 'kg' },
+      ],
+    }))
+
+    await expect(removeCompositeMembersForSource('源A')).resolves.toEqual({ removed: 2, enabled: true })
+    await expect(getCompositeSettings()).resolves.toMatchObject({
+      enabled: true,
+      width: 6,
+      members: [{ sourceName: 'custom-sources/b.js', platform: 'kg' }],
+    })
+  })
+
+  it('删掉最后一个成员时自动关闭复合源，避免留下启用空配置', async () => {
+    store.set(COMPOSITE_SETTING_KEY, JSON.stringify({
+      enabled: true,
+      members: [{ sourceName: '源A', platform: 'tx' }],
+    }))
+
+    await expect(removeCompositeMembersForSource('源A')).resolves.toEqual({ removed: 1, enabled: false })
+    await expect(getCompositeSettings()).resolves.toMatchObject({ enabled: false, members: [] })
+  })
+
+  it('源不在成员表里时不做任何写入', async () => {
+    const raw = JSON.stringify({ enabled: true, members: [{ sourceName: '源A', platform: 'tx' }] })
+    store.set(COMPOSITE_SETTING_KEY, raw)
+
+    await expect(removeCompositeMembersForSource('不存在')).resolves.toEqual({ removed: 0, enabled: true })
+    expect(store.get(COMPOSITE_SETTING_KEY)).toBe(raw)
   })
 })
 

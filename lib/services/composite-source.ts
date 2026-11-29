@@ -1,7 +1,6 @@
 import type { SourceType } from '@/lib/types/music'
 import { logger } from '@/lib/logger'
 import { readSetting, writeSetting } from '@/lib/services/app-setting'
-import { readConfig } from '@/lib/services/source-manager-service'
 
 export const COMPOSITE_SETTING_KEY = 'audioComposite'
 
@@ -145,6 +144,7 @@ export async function saveCompositeSettings(patch: Partial<CompositeSettings>): 
   }
 
   if (next.enabled) {
+    const { readConfig } = await import('@/lib/services/source-manager-service')
     const config = await readConfig()
     const names = new Set(config.sources.map(source => source.name || source.path))
     const unknown = next.members.filter(member => !names.has(member.sourceName))
@@ -157,6 +157,21 @@ export async function saveCompositeSettings(patch: Partial<CompositeSettings>): 
   settingsCache = next
   logger.info('[composite] 配置已保存', { enabled: next.enabled, members: next.members.length, width: next.width })
   return next
+}
+
+export async function removeCompositeMembersForSource(sourceName: string): Promise<{ removed: number; enabled: boolean }> {
+  const current = await getCompositeSettings()
+  const members = current.members.filter(member => member.sourceName !== sourceName)
+  if (members.length === current.members.length) return { removed: 0, enabled: current.enabled }
+  const next = normalizeCompositeSettings({
+    ...current,
+    members,
+    enabled: members.length > 0 ? current.enabled : false,
+  })
+  await writeSetting(COMPOSITE_SETTING_KEY, next)
+  settingsCache = next
+  logger.info('[composite] 删除音源后清理成员', { sourceName, removed: current.members.length - members.length, enabled: next.enabled })
+  return { removed: current.members.length - members.length, enabled: next.enabled }
 }
 
 export async function getCompositeView(settingsOverride?: CompositeSettings): Promise<{ settings: CompositeSettings; lanes: LaneStatView[] }> {
