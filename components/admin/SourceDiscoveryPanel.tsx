@@ -289,6 +289,8 @@ export function SourceDiscoveryPanel() {
   const budgetDirty = useRef(false)
   const [searchQuery, setSearchQuery] = useState('lxmusic source')
   const [searchSort, setSearchSort] = useState<'best' | 'updated' | 'stars'>('updated')
+  const [settingsOpen, setSettingsOpen] = useState(true)
+  const [searchOpen, setSearchOpen] = useState(true)
   const [searchResult, setSearchResult] = useState<RepoSearchView | null>(null)
   const [searchPicked, setSearchPicked] = useState<string[]>([])
   const [searching, setSearching] = useState(false)
@@ -775,20 +777,33 @@ export function SourceDiscoveryPanel() {
         <EmptyState icon={Radar} title="加载失败" description={error} />
       ) : (
         <>
-          <div className="mb-6 rounded-lg border border-border p-4">
-            <label className="mb-3 flex items-center gap-2 text-sm font-medium">
-              <input
-                type="checkbox"
-                checked={Boolean(settings?.enabled)}
-                onChange={e => {
-                  const enabled = e.target.checked
-                  setSettings(prev => prev ? { ...prev, enabled } : prev)
-                  void savePatch({ enabled })
-                }}
-              />
-              启用音源发现（默认关，因为它会向 GitHub 发起请求）
-            </label>
-
+          <div className="mb-6 rounded-lg border border-border">
+            <div className="flex items-center justify-between gap-2 p-4">
+              <label className="flex flex-1 items-center gap-2 text-sm font-medium">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings?.enabled)}
+                  onChange={e => {
+                    const enabled = e.target.checked
+                    setSettings(prev => prev ? { ...prev, enabled } : prev)
+                    void savePatch({ enabled })
+                  }}
+                />
+                启用音源发现（默认关，因为它会向 GitHub 发起请求）
+              </label>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(open => !open)}
+                aria-expanded={settingsOpen}
+                aria-controls="discovery-settings-body"
+                aria-label="展开或收起音源发现设置"
+                className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <ChevronDown className={`h-4 w-4 transition-transform ${settingsOpen ? 'rotate-180' : ''}`} />
+              </button>
+            </div>
+            {settingsOpen ? (
+              <div id="discovery-settings-body" className="px-4 pb-4">
             <div className="mb-3">
               <div className="mb-1 text-xs uppercase text-muted-foreground">扫描的仓库（一行一个 owner/repo）</div>
               <textarea
@@ -900,13 +915,26 @@ export function SourceDiscoveryPanel() {
               没 token 时 GitHub 匿名限额 60 次/小时，仓库数一多就会不够；接口会在起轮前直接告诉你差多少。
               token 只存本库、出网一律脱敏，任何接口都不会把它回给你。
             </p>
+              </div>
+            ) : null}
           </div>
 
-          <div className="mb-6 rounded-lg border border-border p-4">
-            <div className="mb-1 flex items-center gap-2 text-sm font-medium">
-              <Search className="h-4 w-4 text-primary" />
-              搜索 GitHub 仓库
-            </div>
+          <div className="mb-6 rounded-lg border border-border">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(open => !open)}
+              aria-expanded={searchOpen}
+              aria-controls="discovery-search-body"
+              className="flex w-full items-center justify-between gap-2 p-4 text-left"
+            >
+              <span className="flex items-center gap-2 text-sm font-medium">
+                <Search className="h-4 w-4 text-primary" />
+                搜索 GitHub 仓库
+              </span>
+              <ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${searchOpen ? 'rotate-180' : ''}`} />
+            </button>
+            {searchOpen ? (
+              <div id="discovery-search-body" className="px-4 pb-4">
             <p className="mb-3 text-xs text-muted-foreground">
               这一步只搜、只给元数据：勾上再点「加进扫描清单」才会写进库，搜索本身不下载任何正文、不改配置。
               关键词按空格分；<code className="font-mono">in:name</code> 这类限定符可用，但中文词配
@@ -1039,6 +1067,8 @@ export function SourceDiscoveryPanel() {
                   </div>
                 ) : null}
               </>
+            ) : null}
+              </div>
             ) : null}
           </div>
 
