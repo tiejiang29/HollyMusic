@@ -85,11 +85,26 @@ export interface DiscoveryStatus {
   lastError: string | null
 }
 
+export interface ProbeLaneView {
+  interfaceId: string
+  laneId: string
+  endpoint: string
+  method: string
+  requestShapeHash: string
+  keyHash: string | null
+  networkCount: number
+  statusCode: number | null
+  code: string | null
+  msg: string | null
+  urlExists: boolean | null
+}
+
 export interface ProbeCellView {
   outcome: string
   latencyMs: number | null
   container: string | null
   reason: string | null
+  lanes?: ProbeLaneView[]
 }
 
 export interface CandidateProbeView {
@@ -114,6 +129,7 @@ export interface DiscoveryCandidate {
   /** P0-b 判级结果；null = 还没判过 */
   probe: CandidateProbeView | null
   probedAt: string | null
+  interfaceSummary?: { observed: number; duplicate: number }
   /** P0-c：已导入时它在 custom-sources 下的路径；空串 = 没导入过 */
   importedPath: string
   /** P0-c：撞上了**已经装着的源**（content=字节相同 / name=同名不同内容）；null = 没撞 */

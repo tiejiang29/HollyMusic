@@ -82,6 +82,7 @@ interface SourceSlot {
 
 export interface SimulatorInstance {
   simulator: SourceSlot
+  scriptPath: string
   config: {
     name: string
     priority: number
@@ -261,6 +262,7 @@ export class MusicSourceManager {
   private defaultCacheTtl = 60 * 60 * 1000 // 1 hour
   /** 取址瀑布预算（见 UrlBudgets 的三级关系） */
   private budgets: UrlBudgets = readUrlBudgets()
+  private acquireSourceSlot: () => Promise<SourceSlot> = () => getSourceRunner().acquireSlot()
 
   /**
    * 把调用路径的覆盖并进全局预算。只在这次调用里有效，不碰 `this.budgets`。
@@ -424,8 +426,10 @@ export class MusicSourceManager {
     // 初始化每个音源
     for (const sourceConfig of enabledSources) {
       const startTime = Date.now()
+      const scriptPath = path.resolve(process.cwd(), sourceConfig.path)
       const instance: SimulatorInstance = {
-        simulator: await getSourceRunner().acquireSlot(),
+        simulator: await this.acquireSourceSlot(),
+        scriptPath,
         config: {
           name: sourceConfig.name || sourceConfig.path,
           priority: sourceConfig.priority,
@@ -437,7 +441,6 @@ export class MusicSourceManager {
       }
 
       try {
-        const scriptPath = path.resolve(process.cwd(), sourceConfig.path)
         logger.debug(`初始化音源: ${instance.config.name} (${scriptPath})`)
 
         const sourceInfo = await instance.simulator.loadScript(scriptPath)
@@ -632,9 +635,18 @@ export class MusicSourceManager {
     const sourceConfig = instance.sourceInfo?.sources[musicInfo.source]
     if (!sourceConfig?.actions.includes('musicUrl')) throw new Error('该音源不支持此平台的 musicUrl')
     const started = Date.now()
+    let slot: SourceSlot | null = null
     try {
+      const freshSlot = await this.acquireSourceSlot()
+      slot = freshSlot
+      await this.withTimeout(freshSlot.loadScript(instance.scriptPath), 5_000, '单接口测试加载超时')
+      if (typeof freshSlot.getMusicUrlWithTrace !== 'function') throw new Error('当前运行器不支持单接口测试')
       const result = await this.withTimeout(
-        instance.simulator.getMusicUrlWithTrace!(musicInfo.source, musicInfo, quality, { disabledInterfaceIds: [], onlyInterfaceId: interfaceId }),
+        freshSlot.getMusicUrlWithTrace(musicInfo.source, musicInfo, quality, {
+          disabledInterfaceIds: [],
+          onlyInterfaceId: interfaceId,
+          fresh: true,
+        }),
         15_000,
         '单接口测试超时',
       )
@@ -653,6 +665,10 @@ export class MusicSourceManager {
         usedLanes: trace?.lanes || [],
         latencyMs: Date.now() - started,
         error: error instanceof Error ? error.message : String(error),
+      }
+    } finally {
+      if (slot) {
+        try { await slot.dispose?.() } catch {}
       }
     }
   }
@@ -1242,6 +1258,11 @@ export class MusicSourceManager {
   /** 仅供单测：改取址预算 */
   _setBudgetsForTest(budgets: Partial<UrlBudgets>): void {
     this.budgets = { ...this.budgets, ...budgets }
+  }
+
+  /** 仅供单测：注入 fresh slot 工厂 */
+  _setSlotAcquirerForTest(acquire: () => Promise<SourceSlot>): void {
+    this.acquireSourceSlot = acquire
   }
 
   /**

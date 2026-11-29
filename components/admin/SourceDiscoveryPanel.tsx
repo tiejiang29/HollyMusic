@@ -97,6 +97,11 @@ export function ProbeLights({ cells }: { cells: Record<string, ProbeCellView> })
           </span>
         )
       })}
+      {Object.values(cells).reduce((sum, cell) => sum + (cell.lanes?.length || 0), 0) > 0 ? (
+        <span className="w-full text-[10px] text-muted-foreground">
+          观察到 {Object.values(cells).reduce((sum, cell) => sum + (cell.lanes?.length || 0), 0)} 条接口
+        </span>
+      ) : null}
     </span>
   )
 }
@@ -1377,7 +1382,7 @@ export function SourceDiscoveryPanel() {
                       </td>
                       <td className="px-4 py-3 text-xs">
                         {row.probe
-                          ? <ProbeLights cells={row.probe.cells} />
+                          ? <div><ProbeLights cells={row.probe.cells} />{row.interfaceSummary?.duplicate ? <div className="mt-1 text-[10px] text-amber-600">{row.interfaceSummary.duplicate} 条接口与现有目录重复</div> : null}</div>
                           : <span className="text-muted-foreground">{status?.probingId === row.id ? '判级中…' : '未判'}</span>}
                       </td>
                       <td className="w-[13rem] min-w-[12rem] whitespace-nowrap px-4 py-3">

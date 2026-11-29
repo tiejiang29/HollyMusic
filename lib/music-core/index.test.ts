@@ -194,6 +194,40 @@ describe('LXEnvironmentSimulator 沙箱端到端', () => {
     }
   })
 
+  it('fresh 单接口测试绕过请求合并，相同请求也会真实联网两次', async () => {
+    let hitCount = 0
+    const server = await startTestServer((_req, res) => {
+      hitCount++
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"ok":true}')
+      }, 50)
+    })
+    try {
+      const sim = new LXEnvironmentSimulator()
+      await sim.executeScript(`
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          const url = 'http://127.0.0.1:${server.port}/fresh-target'
+          const once = () => new Promise((resolve, reject) => request(url, {}, (err, resp) => err ? reject(err) : resolve(resp.statusCode)))
+          return Promise.all([once(), once()]).then(() => 'https://example.com/fresh')
+        })
+        ${INITED_KW}
+      `)
+      const descriptor = backendRegistry.describeRequest(`http://127.0.0.1:${server.port}/fresh-target`, {}, 'get')
+      const targetId = backendRegistry.buildInterfaceId('kw', descriptor)
+      const traced = await sim.getMusicUrlWithTrace('kw', { songmid: 'fresh-1' }, '128k', {
+        disabledInterfaceIds: [], onlyInterfaceId: targetId, fresh: true,
+      })
+      expect(traced.url).toBe('https://example.com/fresh')
+      expect(hitCount).toBe(2)
+      expect(traced.usedLanes.find((lane: { interfaceId: string }) => lane.interfaceId === targetId)?.networkCount).toBe(2)
+    } finally {
+      await server.close()
+    }
+  })
+
   it('trace 并发隔离：同一 simulator 两路调用不会串 songId 或 endpoint', async () => {
     const server = await startTestServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })

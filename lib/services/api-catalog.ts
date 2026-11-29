@@ -4,6 +4,8 @@ import { logger } from '../logger'
 export interface ApiRequestPolicy {
   disabledInterfaceIds: string[]
   onlyInterfaceId?: string
+  /** 单接口深测：绕过请求合并，确保目标接口真的再发一次网络请求 */
+  fresh?: boolean
 }
 
 export interface RuntimeApiLane {

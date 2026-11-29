@@ -98,6 +98,7 @@ beforeEach(() => {
   readConfigMock.mockResolvedValue({ sources: [] })
   fsReadFileMock.mockReset()
   fsReadFileMock.mockResolvedValue('')
+  delete prismaMock.apiInterface
   prismaMock.appSetting.findUnique = vi.fn(async ({ where }: KeyWhere) =>
     settingRows.has(where.key) ? { value: settingRows.get(where.key) } : null)
   prismaMock.appSetting.upsert = vi.fn(async ({ where, create, update }: SettingUpsert) => {
@@ -521,7 +522,16 @@ function fakeRunner(options: { loadOk?: boolean; loadError?: string; probeImpl?:
     validateScript: vi.fn(async () => (options.loadOk === false
       ? { ok: false, error: options.loadError ?? '脚本没发 inited' }
       : { ok: true, sourceInfo: { sources: { tx: {} } } })),
-    probeScript: vi.fn(options.probeImpl ?? (async () => ({ ok: true, sourceInfo: {}, callValue: 'https://cdn.example.test/play.mp3' }))),
+    probeScript: vi.fn(options.probeImpl ?? (async () => ({
+      ok: true,
+      sourceInfo: {},
+      callValue: 'https://cdn.example.test/play.mp3',
+      usedLanes: [{
+        interfaceId: 'iface-test', laneId: 'lane-test', endpoint: 'https://api.example.test/resolve', method: 'GET',
+        requestShapeHash: 'shape-test', keyHash: null, networkCount: 1, statusCode: 200,
+        code: '0', msg: 'ok', urlExists: true,
+      }],
+    }))),
   }
 }
 
@@ -555,6 +565,7 @@ describe('probeCandidate', () => {
     expect(report.shaVerified).toBe(true)
     expect(report.cells.tx?.outcome).toBe('ok')
     expect(report.cells.tx?.container).toBe('mp3')
+    expect(report.cells.tx?.lanes).toEqual([expect.objectContaining({ interfaceId: 'iface-test', endpoint: 'https://api.example.test/resolve', networkCount: 1 })])
     expect(report.note).toBe('1/1 个平台真出货')
     expect(runner.validateScript).toHaveBeenCalledTimes(1)
     expect(runner.probeScript).toHaveBeenCalledTimes(1)
@@ -1064,6 +1075,22 @@ describe('候选列表排序（判级真出货优先，静态分只给没判过�
     seedSuspect({ scriptName: '没判 v1', score: 30 })
     expect((await listCandidates()).map(v => v.scriptName)).toEqual(['新 v1', '旧 v1', '没判 v1'])
     expect((await listCandidates({ take: 1 })).map(v => v.scriptName)).toEqual(['新 v1'])
+  })
+
+  it('候选判级里观察到的接口会与现有运行时目录去重计数', async () => {
+    seedSuspect({
+      probeJson: JSON.stringify({
+        cells: { tx: { outcome: 'ok', latencyMs: 10, container: 'mp3', reason: null, lanes: [{
+          interfaceId: 'iface-test', laneId: 'lane-test', endpoint: 'https://api.example.test/resolve', method: 'GET',
+          requestShapeHash: 'shape-test', keyHash: null, networkCount: 1, statusCode: 200, code: '0', msg: 'ok', urlExists: true,
+        }] } },
+        shaVerified: true,
+        note: null,
+      }),
+    })
+    prismaMock.apiInterface = { findMany: vi.fn(async () => [{ platform: 'tx', endpoint: 'https://api.example.test/resolve', method: 'GET', keyHash: null }]) }
+    const [view] = await listCandidates()
+    expect(view.interfaceSummary).toEqual({ observed: 1, duplicate: 1 })
   })
 
   it('shipmentOf：从没判过与"判过但零出货"是两回事（排序分档与面板都靠这个）', () => {

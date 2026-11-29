@@ -55,6 +55,17 @@ on(EVENT_NAMES.request, ({ action, info }) => {
 send(EVENT_NAMES.inited, { sources: { kw: { type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['128k', '320k'] } } })
 `
 
+const TRACED_SCRIPT = `
+const { EVENT_NAMES, on, send, request } = globalThis.lx
+on(EVENT_NAMES.request, ({ action }) => {
+  if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+  return new Promise(resolve => {
+    request('http://127.0.0.1:9/probe', { timeout: 1000 }, () => resolve('https://example.com/stream.mp3'))
+  })
+})
+send(EVENT_NAMES.inited, { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } })
+`
+
 /** 崩溃风暴脚本：握手通过后沙箱 interval 同步死循环，卡死子进程事件循环（心跳失联路径） */
 const CRASH_LOOP_SCRIPT = `
 const { EVENT_NAMES, on, send } = globalThis.lx
@@ -186,6 +197,22 @@ describe('SourceRunnerClient 子进程集成', () => {
       const bad = await runner.validateScript('require("child_process").execSync("echo pwned")')
       expect(bad.ok).toBe(false)
       expect(bad.error).toMatch(/require is not defined/)
+    }
+  )
+
+  it(
+    '一次性判级通道回传 usedLanes，候选才能看到接口身份',
+    { timeout: 30_000 },
+    async () => {
+      const runner = createClient()
+      const probed = await runner.probeScript(TRACED_SCRIPT, { source: 'kw', musicInfo: MUSIC_INFO, quality: '128k' }, 10_000)
+      expect(probed.ok).toBe(true)
+      expect(probed.callValue).toBe('https://example.com/stream.mp3')
+      expect(probed.usedLanes).toEqual([expect.objectContaining({
+        endpoint: 'http://127.0.0.1:9/probe',
+        method: 'GET',
+        networkCount: 1,
+      })])
     }
   )
 

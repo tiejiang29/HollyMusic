@@ -1638,6 +1638,8 @@ export interface CandidateView {
   /** P0-b 判级结果；null = 还没判过 */
   probe: CandidateProbeReport | null
   probedAt: string | null
+  /** 判级里观察到的去重接口数，以及其中已存在于运行时目录的接口数 */
+  interfaceSummary: { observed: number; duplicate: number }
   /** P0-c：已导入时它在 custom-sources 下的路径；空串 = 没导入过 */
   importedPath: string
   /**
@@ -1700,6 +1702,21 @@ function compareCandidatesForList(a: CandidateListRank, b: CandidateListRank): n
 /** 假库里这些时间列可能是 undefined（真 Prisma 不会），按 0 算就好，别让排序把测试炸掉 */
 const epochOf = (value: Date | null | undefined): number => (value instanceof Date ? value.getTime() : 0)
 
+function interfaceKey(platform: string, endpoint: string, method: string, keyHash: string | null): string {
+  return `${platform}\u0000${endpoint}\u0000${method}\u0000${keyHash || ''}`
+}
+
+function reportInterfaceKeys(report: CandidateProbeReport | null): Set<string> {
+  const keys = new Set<string>()
+  for (const [platform, cell] of Object.entries(report?.cells || {})) {
+    for (const lane of Array.isArray(cell.lanes) ? cell.lanes : []) {
+      if (!lane.endpoint) continue
+      keys.add(interfaceKey(platform, lane.endpoint, lane.method, lane.keyHash))
+    }
+  }
+  return keys
+}
+
 export async function listCandidates(filter: { verdict?: string; state?: string; take?: number } = {}): Promise<CandidateView[]> {
   const rows = await prisma.sourceCandidate.findMany({
     where: {
@@ -1720,12 +1737,23 @@ export async function listCandidates(filter: { verdict?: string; state?: string;
   }))
   ranked.sort((a, b) => compareCandidatesForList(a.rank, b.rank))
   const page = ranked.slice(0, filter.take ?? 200)
+  const probes = page.map(({ row }) => parseProbeReport(row.probeJson))
+  const candidateKeys = probes.map(reportInterfaceKeys)
+  const endpoints = [...new Set([...candidateKeys.flatMap(keys => [...keys].map(key => key.split('\u0000')[1]))].filter(Boolean))]
+  const installed = endpoints.length && prisma.apiInterface?.findMany
+    ? await prisma.apiInterface.findMany({
+      where: { endpoint: { in: endpoints } },
+      select: { platform: true, endpoint: true, method: true, keyHash: true },
+    })
+    : []
+  const installedKeys = new Set(installed.map(row => interfaceKey(row.platform, row.endpoint, row.method, row.keyHash)))
   // 空列表时不去读盘上那十几份脚本
-  const index = page.length ? await installedTwinIndex() : { byHash: new Map<string, InstalledTwin>(), byName: new Map<string, InstalledTwin>(), names: [] }
-  return page.map(({ row }) => {
-    const twin = findInstalledTwin(index, row)
+  const twinIndex = page.length ? await installedTwinIndex() : { byHash: new Map<string, InstalledTwin>(), byName: new Map<string, InstalledTwin>(), names: [] }
+  return page.map(({ row }, index) => {
+    const twin = findInstalledTwin(twinIndex, row)
     // 已经报了硬撞车就不再补近似那句，同一格出现两句话只会让人以为是两件事
-    const similar = twin ? null : findSimilarInstalledName(index.names, row.nameKey)
+    const similar = twin ? null : findSimilarInstalledName(twinIndex.names, row.nameKey)
+    const keys = candidateKeys[index]
     return {
       id: row.id,
       repo: row.repo,
@@ -1738,8 +1766,9 @@ export async function listCandidates(filter: { verdict?: string; state?: string;
       reason: row.reason,
       sizeBytes: row.sizeBytes,
       checkedAt: row.checkedAt ? row.checkedAt.toISOString() : null,
-      probe: parseProbeReport(row.probeJson),
+      probe: probes[index],
       probedAt: row.probedAt ? row.probedAt.toISOString() : null,
+      interfaceSummary: { observed: keys.size, duplicate: [...keys].filter(key => installedKeys.has(key)).length },
       importedPath: row.importedPath,
       duplicateOf: twin ? twinView(row, twin) : null,
       similarTo: similar ? { path: similar.path, name: similar.name } : null,
@@ -1770,6 +1799,20 @@ export async function dismissCandidate(id: number): Promise<void> {
 // ————— P0-b：一次性 slot 判级 —————
 
 /** 单平台一次判级的结果；outcome 与周测同口径，另加三种"没跑到"的形态 */
+export interface CandidateProbeLane {
+  interfaceId: string
+  laneId: string
+  endpoint: string
+  method: string
+  requestShapeHash: string
+  keyHash: string | null
+  networkCount: number
+  statusCode: number | null
+  code: string | null
+  msg: string | null
+  urlExists: boolean | null
+}
+
 export interface CandidateProbeCell {
   /**
    * `harness` = 我们自己的通道没跑成（一次性进程崩了/起不来/IPC 断），
@@ -1780,6 +1823,8 @@ export interface CandidateProbeCell {
   latencyMs: number | null
   container: string | null
   reason: string | null
+  /** 这一次取址实际观察到的接口；旧报告没有这个字段时按空数组处理 */
+  lanes?: CandidateProbeLane[]
 }
 
 export interface CandidateProbeReport {
@@ -1816,7 +1861,7 @@ export interface OneShotRunner {
   readonly mode: string
   validateScript(content: string, timeoutMs?: number): Promise<{ ok: boolean; sourceInfo?: unknown; error?: string }>
   probeScript(content: string, call: { source: string; musicInfo: unknown; quality: string }, timeoutMs?: number):
-    Promise<{ ok: boolean; sourceInfo?: unknown; callValue?: unknown; callError?: string; error?: string }>
+    Promise<{ ok: boolean; sourceInfo?: unknown; callValue?: unknown; callError?: string; usedLanes?: unknown[]; traceId?: string | null; error?: string }>
 }
 
 let runnerOverride: OneShotRunner | null = null
@@ -1874,6 +1919,44 @@ async function fetchScriptText(rawUrl: string, token: string): Promise<string> {
  * 是真实失败，不能一起算成噪声。
  */
 const HARNESS_FAILURE = /进程异常退出|进程启动失败|消息发送失败/
+
+function probeLaneView(value: unknown): CandidateProbeLane | null {
+  if (!value || typeof value !== 'object') return null
+  const lane = value as Record<string, unknown>
+  if (typeof lane.endpoint !== 'string' || typeof lane.interfaceId !== 'string') return null
+  const msg = lane.msg == null ? null : String(lane.msg)
+    .replace(/https?:\/\/[^\s]+/gi, raw => {
+      try { const url = new URL(raw); return `${url.origin}${url.pathname}` } catch { return '[url]' }
+    })
+    .replace(/(\b(?:api.?key|app.?key|access.?token|auth.?token|client.?secret|credential|authorization|vkey|token|secret|key)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+    .slice(0, 240)
+  return {
+    interfaceId: lane.interfaceId,
+    laneId: typeof lane.laneId === 'string' ? lane.laneId : '',
+    endpoint: lane.endpoint,
+    method: typeof lane.method === 'string' ? lane.method : 'GET',
+    requestShapeHash: typeof lane.requestShapeHash === 'string' ? lane.requestShapeHash : '',
+    keyHash: typeof lane.keyHash === 'string' ? lane.keyHash : null,
+    networkCount: Number.isFinite(lane.networkCount) ? Number(lane.networkCount) : 0,
+    statusCode: Number.isInteger(lane.statusCode) ? Number(lane.statusCode) : null,
+    code: lane.code == null ? null : String(lane.code).slice(0, 80),
+    msg,
+    urlExists: typeof lane.urlExists === 'boolean' ? lane.urlExists : null,
+  }
+}
+
+function probeLanes(values: unknown): CandidateProbeLane[] {
+  if (!Array.isArray(values)) return []
+  const seen = new Set<string>()
+  const out: CandidateProbeLane[] = []
+  for (const value of values) {
+    const lane = probeLaneView(value)
+    if (!lane || seen.has(lane.interfaceId)) continue
+    seen.add(lane.interfaceId)
+    out.push(lane)
+  }
+  return out
+}
 
 /** 判级结论里有没有通道问题（面板据此提示可重判，导入闸门仍按"有没有真出货"算） */
 export function hasHarnessCell(report: CandidateProbeReport | null): boolean {
@@ -1986,7 +2069,7 @@ export async function probeCandidate(id: number, opts: { force?: boolean } = {})
       runner.probeScript(content, { source: platform, musicInfo: sample, quality: PROBE_QUALITY }, PROBE_CALL_TIMEOUT_MS),
       PROBE_CALL_TIMEOUT_MS + 2_000,
       `${platform} 取址`,
-    ).catch((err): { ok: boolean; error?: string; callValue?: unknown; callError?: string } => (
+    ).catch((err): { ok: boolean; error?: string; callValue?: unknown; callError?: string; usedLanes?: unknown[] } => (
       { ok: false, error: err instanceof Error ? err.message : String(err) }
     ))
     const elapsedMs = Date.now() - started
@@ -1997,6 +2080,7 @@ export async function probeCandidate(id: number, opts: { force?: boolean } = {})
         outcome: harness ? 'harness' : elapsedMs >= PROBE_CALL_TIMEOUT_MS ? 'timeout' : 'error',
         latencyMs: elapsedMs, container: null,
         reason: String(probed.error ?? '一次性进程失败').slice(0, 120),
+        lanes: probeLanes(probed.usedLanes),
       }
       continue
     }
@@ -2005,16 +2089,17 @@ export async function probeCandidate(id: number, opts: { force?: boolean } = {})
       report.cells[platform] = {
         outcome: elapsedMs >= PROBE_CALL_TIMEOUT_MS ? 'timeout' : isContentMiss(failure) ? 'no-address' : 'error',
         latencyMs: elapsedMs, container: null, reason: failure.slice(0, 120),
+        lanes: probeLanes(probed.usedLanes),
       }
       continue
     }
     const url = probed.callValue
     if (typeof url !== 'string' || !url.trim()) {
-      report.cells[platform] = { outcome: 'no-address', latencyMs: elapsedMs, container: null, reason: '脚本返回空地址' }
+      report.cells[platform] = { outcome: 'no-address', latencyMs: elapsedMs, container: null, reason: '脚本返回空地址', lanes: probeLanes(probed.usedLanes) }
       continue
     }
     const head = await verifyHead(url)
-    report.cells[platform] = { ...head, latencyMs: elapsedMs }
+    report.cells[platform] = { ...head, latencyMs: elapsedMs, lanes: probeLanes(probed.usedLanes) }
   }
 
   const cells = Object.values(report.cells)

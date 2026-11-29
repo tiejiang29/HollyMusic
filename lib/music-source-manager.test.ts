@@ -23,6 +23,12 @@ vi.mock('./services/api-catalog', () => ({
   getApiRequestPolicy: vi.fn(async () => ({ disabledInterfaceIds: [] })),
   recordRuntimeTrace: vi.fn(async () => {}),
 }))
+const { acquireSlot, freshLoadScript, freshGetMusicUrlWithTrace, freshDispose } = vi.hoisted(() => ({
+  acquireSlot: vi.fn(),
+  freshLoadScript: vi.fn(),
+  freshGetMusicUrlWithTrace: vi.fn(),
+  freshDispose: vi.fn(),
+}))
 
 const { MusicSourceManager, readUrlBudgets, readSpeakerUrlBudgets, SourceTimeoutError } = await import('./music-source-manager')
 const { sourceHealth } = await import('./server/source-health')
@@ -35,6 +41,14 @@ beforeEach(() => {
   sourceHealth.reset()
   vi.mocked(findAlternativesForPlatforms).mockReset().mockResolvedValue([])
   vi.mocked(recordRuntimeTrace).mockClear()
+  acquireSlot.mockReset().mockResolvedValue({
+    loadScript: freshLoadScript,
+    getMusicUrlWithTrace: freshGetMusicUrlWithTrace,
+    dispose: freshDispose,
+  })
+  freshLoadScript.mockReset().mockResolvedValue({})
+  freshGetMusicUrlWithTrace.mockReset()
+  freshDispose.mockReset().mockResolvedValue(undefined)
 })
 
 const QUALITIES = ['128k', '320k', 'flac', 'flac24bit']
@@ -54,6 +68,7 @@ function fakeSource(
       getLyric: async () => null,
       getPic: async () => null,
     },
+    scriptPath: `/tmp/${name}.js`,
     config: { name, priority: 1, enabled: true },
     initialized: true,
     sourceInfo: {
@@ -82,6 +97,7 @@ function managerWith(instances: SimulatorInstance[], budgets: object) {
   const m = new MusicSourceManager()
   m._setBudgetsForTest(budgets)
   m._setInstancesForTest(instances)
+  m._setSlotAcquirerForTest(acquireSlot)
   return m
 }
 
@@ -389,17 +405,36 @@ describe('周测取址不受 pt 拦（pt 只管派活，不能拿来筛题目）
 })
 
 describe('单接口调用的策略与证据隔离', () => {
-  it('只传目标接口身份，不写播放健康账本', async () => {
+  it('单接口测试用新 slot 重新加载，只传目标身份且不写播放健康账本', async () => {
     const call = vi.fn(async () => ({ url: 'https://ok/target.flac', usedLanes: [{ interfaceId: 'a'.repeat(24) }] }))
+    freshGetMusicUrlWithTrace.mockImplementation(call)
     const instance = fakeSource('单测源', async () => 'https://unused')
-    instance.simulator.getMusicUrlWithTrace = call as never
+    const oldCall = vi.fn(async () => ({ url: 'https://unused', usedLanes: [] }))
+    instance.simulator.getMusicUrlWithTrace = oldCall as never
     const manager = managerWith([instance], {})
     const result = await manager.probeSourceInterface('单测源', musicInfo, '320k', 'a'.repeat(24))
+    expect(acquireSlot).toHaveBeenCalledTimes(1)
+    expect(freshLoadScript).toHaveBeenCalledWith(instance.scriptPath)
     expect(call).toHaveBeenCalledWith('kw', musicInfo, '320k', {
-      disabledInterfaceIds: [], onlyInterfaceId: 'a'.repeat(24),
+      disabledInterfaceIds: [], onlyInterfaceId: 'a'.repeat(24), fresh: true,
     })
+    expect(oldCall).not.toHaveBeenCalled()
+    expect(freshDispose).toHaveBeenCalledTimes(1)
     expect(result).toMatchObject({ url: 'https://ok/target.flac', error: null })
     expect(sourceHealth.view('单测源', 'kw')).toBeNull()
+  })
+
+  it('单接口加载或调用失败都会释放 fresh slot', async () => {
+    const instance = fakeSource('失败单测源', async () => 'https://unused')
+    const manager = managerWith([instance], {})
+    freshLoadScript.mockRejectedValueOnce(new Error('加载失败'))
+    await expect(manager.probeSourceInterface('失败单测源', musicInfo, '320k', 'a'.repeat(24))).resolves.toMatchObject({ error: '加载失败' })
+    expect(freshDispose).toHaveBeenCalledTimes(1)
+    freshGetMusicUrlWithTrace.mockRejectedValueOnce(Object.assign(new Error('业务失败'), { lxTrace: { lanes: [{ interfaceId: 'b'.repeat(24) }] } }))
+    await expect(manager.probeSourceInterface('失败单测源', musicInfo, '320k', 'b'.repeat(24))).resolves.toMatchObject({
+      error: '业务失败', usedLanes: [{ interfaceId: 'b'.repeat(24) }],
+    })
+    expect(freshDispose).toHaveBeenCalledTimes(2)
   })
 
   it('脚本抛错时也保留已观察接口，失败接口不会从目录消失', async () => {
