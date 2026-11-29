@@ -264,6 +264,11 @@ export function pruneOrphanCandidates(): Promise<{ removed: number; keptImported
   return apiPost<{ removed: number; keptImported: string[] }>('admin/source-discovery', { action: 'prune' })
 }
 
+/** 清空全部发现候选（含已导入记录）；已安装的音源、脚本与配置不受影响 */
+export function clearDiscoveryCandidates(): Promise<{ cleared: number }> {
+  return apiPost<{ cleared: number }>('admin/source-discovery', { action: 'clear' })
+}
+
 export function saveDiscoverySettings(payload: {
   enabled?: boolean
   repos?: string[]

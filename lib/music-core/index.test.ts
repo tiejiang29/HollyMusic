@@ -25,6 +25,8 @@ async function startTestServer(handler: http.RequestListener): Promise<{ port: n
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const LXEnvironmentSimulator = require('./index')
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const backendRegistry = require('./backend-registry')
 
 const INITED_KW = `send(EVENT_NAMES.inited, { sources: { kw: { type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['128k', '320k'] } } })`
 
@@ -102,6 +104,165 @@ describe('LXEnvironmentSimulator 沙箱端到端', () => {
 
     const lyric = await sim.getLyric('kw', { songmid: '123' })
     expect(lyric.lyric).toBe('[00:00.00]hello')
+  })
+
+  it('trace：记录脚本实际请求的 endpoint + keyHash，旧 getMusicUrl 仍返回字符串', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+    try {
+      const sim = new LXEnvironmentSimulator()
+      await sim.executeScript(`
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action, info }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            request('http://127.0.0.1:${server.port}/v1/song?apikey=raw-secret&mid=' + info.musicInfo.songmid,
+              { headers: { 'X-Test': 'yes' } }, (err, resp, body) => {
+                if (err) return reject(err)
+                resolve('https://example.com/' + body.ok + '/' + resp.statusCode)
+              })
+          })
+        })
+        ${INITED_KW}
+      `)
+
+      const legacy = await sim.getMusicUrl('kw', { songmid: 'legacy' }, '128k')
+      expect(legacy).toBe('https://example.com/true/200')
+
+      const traced = await sim.getMusicUrlWithTrace('kw', { songmid: 'trace-1' }, '128k')
+      expect(traced.url).toBe('https://example.com/true/200')
+      expect(traced.usedLanes).toHaveLength(1)
+      expect(traced.usedLanes[0].endpoint).toBe(`http://127.0.0.1:${server.port}/v1/song`)
+      expect(traced.usedLanes[0].songId).toBe('trace-1')
+      expect(JSON.stringify(traced)).not.toContain('raw-secret')
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('单接口策略只放行目标身份，停用接口在出网前阻断', async () => {
+    let hitCount = 0
+    const server = await startTestServer((req, res) => {
+      hitCount++
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+    try {
+      const sim = new LXEnvironmentSimulator()
+      await sim.executeScript(`
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            const base = 'http://127.0.0.1:${server.port}'
+            request(base + '/blocked', {}, err => {
+              if (!err) return reject(new Error('blocked endpoint reached network'))
+              request(base + '/target', {}, (targetErr, resp, body) => {
+                if (targetErr) return reject(targetErr)
+                resolve('https://example.com/' + body.ok + '/' + resp.statusCode)
+              })
+            })
+          })
+        })
+        ${INITED_KW}
+      `)
+      const targetUrl = `http://127.0.0.1:${server.port}/target`
+      const targetDescriptor = backendRegistry.describeRequest(targetUrl, {}, 'get')
+      const targetId = backendRegistry.buildInterfaceId('kw', targetDescriptor)
+      backendRegistry.markLaneBad({
+        ...targetDescriptor,
+        platform: 'kw',
+        songId: 'policy-1',
+        quality: '128k',
+      }, '先前的坏载荷', 60_000)
+      const traced = await sim.getMusicUrlWithTrace('kw', { songmid: 'policy-1' }, '128k', {
+        disabledInterfaceIds: [], onlyInterfaceId: targetId,
+      })
+      expect(traced.url).toBe('https://example.com/true/200')
+      expect(hitCount).toBe(1)
+      expect(traced.usedLanes).toHaveLength(2)
+      expect(traced.usedLanes.find((lane: { interfaceId: string }) => lane.interfaceId === targetId)?.networkCount).toBe(1)
+
+      await expect(sim.getMusicUrlWithTrace('kw', { songmid: 'policy-2' }, '128k', {
+        disabledInterfaceIds: [targetId], onlyInterfaceId: targetId,
+      })).rejects.toThrow(/接口已被管理员停用/)
+      expect(hitCount).toBe(1)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('trace 并发隔离：同一 simulator 两路调用不会串 songId 或 endpoint', async () => {
+    const server = await startTestServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+    try {
+      const sim = new LXEnvironmentSimulator()
+      await sim.executeScript(`
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action, info }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            request('http://127.0.0.1:${server.port}/' + info.musicInfo.songmid, {}, (err, resp, body) => {
+              if (err) return reject(err)
+              resolve('https://example.com/' + info.musicInfo.songmid + '/' + body.ok)
+            })
+          })
+        })
+        ${INITED_KW}
+      `)
+
+      const [a, b] = await Promise.all([
+        sim.getMusicUrlWithTrace('kw', { songmid: 'song-A' }, '128k'),
+        sim.getMusicUrlWithTrace('kw', { songmid: 'song-B' }, '128k'),
+      ])
+      expect(a.usedLanes[0].songId).toBe('song-A')
+      expect(b.usedLanes[0].songId).toBe('song-B')
+      expect(a.usedLanes[0].endpoint).toBe(`http://127.0.0.1:${server.port}/song-A`)
+      expect(b.usedLanes[0].endpoint).toBe(`http://127.0.0.1:${server.port}/song-B`)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('请求合并与 lane 负缓存：同请求只打一次，判坏后同歌同档不再发网络', async () => {
+    let hitCount = 0
+    const server = await startTestServer((_req, res) => {
+      hitCount++
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+    try {
+      const sim = new LXEnvironmentSimulator()
+      await sim.executeScript(`
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action, info }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          const url = 'http://127.0.0.1:${server.port}/v1/song?apikey=same-key&mid=' + info.musicInfo.songmid
+          return new Promise((resolve, reject) => {
+            Promise.all([
+              new Promise((res, rej) => request(url, {}, (err, resp, body) => err ? rej(err) : res(body))),
+              new Promise((res, rej) => request(url, {}, (err, resp, body) => err ? rej(err) : res(body))),
+            ]).then(values => resolve('https://example.com/' + values[0].ok)).catch(reject)
+          })
+        })
+        ${INITED_KW}
+      `)
+
+      const first = await sim.getMusicUrlWithTrace('kw', { songmid: 'same-song' }, '128k')
+      expect(first.url).toBe('https://example.com/true')
+      expect(hitCount).toBe(1)
+      expect(first.usedLanes).toHaveLength(1)
+
+      sim.markBackendLanesBad(first.usedLanes, 'trial clip')
+      await expect(sim.getMusicUrl('kw', { songmid: 'same-song' }, '128k')).rejects.toThrow(/后端 lane 已标记不可用/)
+      expect(hitCount).toBe(1)
+    } finally {
+      await server.close()
+    }
   })
 
   it('lx.request 网络桥：响应对象/JSON body/字节跨界转换', async () => {

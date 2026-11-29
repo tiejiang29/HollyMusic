@@ -2146,6 +2146,16 @@ async function runProbeBatch(limit: number, includeObfuscated: boolean): Promise
   logger.info('[discovery] 批量判级结束', { 总数: batch.total, 判了: batch.done, 出货: batch.withAddress, 失败: batch.failed, 停止: batch.stopped })
 }
 
+export async function clearDiscoveryCandidates(): Promise<{ cleared: number }> {
+  const status = discoveryStatus()
+  if (status.running || status.draining || status.probeBatch?.running || status.probingId !== null) {
+    throw new SourceDiscoveryError('当前有发现或判级任务在跑，先停止并等它结束再清空候选', 409)
+  }
+  const result = await prisma.sourceCandidate.deleteMany({})
+  logger.info('[discovery] 清空全部候选', { 删除: result.count })
+  return { cleared: result.count }
+}
+
 /**
  * 清掉"扫描列表里已经没有的仓"留下的候选行（比如把停更仓从列表里删掉之后剩下的尾巴）。
  *

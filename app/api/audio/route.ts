@@ -26,12 +26,13 @@ import { musicSourceManager } from '@/lib/music-source-manager'
 import type { QualityType } from '@/lib/types/music'
 import { parseIntervalToSeconds } from '@/lib/types/player'
 import { audioServe } from '@/lib/audio-serve'
-import type { UpstreamUrlResolver } from '@/lib/audio-serve'
+import type { UpstreamCandidateResolver, UpstreamUrlResolver } from '@/lib/audio-serve'
 import { getAuthState } from '@/lib/services/user-context'
 import { verifyShareAudioToken } from '@/lib/services/auth'
 import { cacheNativeLyricForMusic } from '@/lib/services/lyrics'
 import { serveFromLibrary, ingestFromCache } from '@/lib/services/music-library'
 import { minDeclaredBytes as computeMinDeclaredBytes } from '@/lib/server/audio-integrity'
+import { getCompositeSettings } from '@/lib/services/composite-source'
 
 function buildErrorResponse(status: number, code: string, message: string): Response {
   return new Response(
@@ -115,14 +116,49 @@ async function handleAudio(request: NextRequest, isHead: boolean): Promise<Respo
       return musicSourceManager.getMusicUrlWithProvider(musicInfo, quality, { excludeProviders })
     }
 
+    const qualityFallback: QualityType[] = ['flac24bit', 'flac', '320k', '128k']
+    const qualityStart = qualityFallback.indexOf(quality)
+    const qualityLadder = (qualityStart >= 0 ? qualityFallback.slice(qualityStart) : [quality, ...qualityFallback])
+      .filter(item => musicInfo._types[item])
+    const composite = await getCompositeSettings()
+    const compositeEnabled = composite.enabled && composite.members.length > 0
+    const candidateResolver: UpstreamCandidateResolver = async function* (candidateQuality, excludeProviders, excludeLanes, deadline) {
+      if (!musicSourceManager.isInitialized()) {
+        await musicSourceManager.initialize()
+      }
+      yield* musicSourceManager.getMusicUrlCandidates(musicInfo, candidateQuality, {
+        excludeProviders,
+        excludeLanes,
+        width: composite.width,
+        deadline,
+        members: composite.members,
+        crossPlatformMode: composite.crossPlatformMode,
+        budgets: {
+          urlMs: composite.resolveMs,
+          perSourceMs: composite.resolveMs,
+          totalMs: composite.chainMs,
+        },
+      })
+    }
+
     return await audioServe.serve({
       cacheKey,
       upstreamUrlResolver,
+      candidateResolver: compositeEnabled ? candidateResolver : undefined,
+      qualityLadder: compositeEnabled ? qualityLadder : undefined,
+      candidateWidth: compositeEnabled ? composite.width : undefined,
+      candidateHoldMs: compositeEnabled ? composite.holdMs : undefined,
+      firstByteTimeoutMs: compositeEnabled ? composite.headerMs : undefined,
+      swapChainTimeoutMs: compositeEnabled ? composite.chainMs : undefined,
       rangeHeader,
       isHead,
       intervalSec: parseIntervalToSeconds(musicInfo.interval),
       // 试听片段早判的对照基准：这首歌各档位声明的最小字节数（认不出就不校验）
       minDeclaredBytes: computeMinDeclaredBytes(musicInfo.types?.map(t => t.size)),
+      onBadLanes: (lanes, context) => {
+        if (!context.provider) return
+        return musicSourceManager.markBackendLanesBad(context.provider, lanes, context.reason)
+      },
       // 完成后：歌词预缓存 + 边听边下入库（music-library 内部处理去重/配额）
       onCached: () => Promise.all([
         cacheNativeLyricForMusic(musicInfo),

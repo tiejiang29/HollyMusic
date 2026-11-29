@@ -26,7 +26,7 @@ vi.mock('@/lib/search-config', () => ({
   getSearchSources: vi.fn(async () => []),
 }))
 
-const { findAlternatives, findBestAlternative, clearToggleCache } = await import('./source-toggle')
+const { findAlternatives, findBestAlternative, findAlternativesForPlatforms, clearToggleCache } = await import('./source-toggle')
 
 function mi(overrides: Partial<Record<string, unknown>> = {}) {
   return {
@@ -66,8 +66,19 @@ describe('findAlternatives 本地优先', () => {
     expect(findManyMock).toHaveBeenCalledTimes(1)
     expect(searchMock).not.toHaveBeenCalled()
     expect(origin).toBe('local')
-    expect(candidates.map(c => c.source)).toEqual(['wy', 'tx'])
+    expect(candidates.map(c => c.source)).toEqual(['tx', 'wy'])
     expect(candidates[0].musicInfo.name).toBe('晴天')
+  })
+
+  it('同时长候选按腾讯→酷我→酷狗→咪咕→网易排序，网易排最后', async () => {
+    findManyMock.mockResolvedValue([
+      row({ source: 'wy', songmid: 'wy-1', data: JSON.stringify(mi({ source: 'wy', songmid: 'wy-1' })) }),
+      row({ source: 'mg', songmid: 'mg-1', data: JSON.stringify(mi({ source: 'mg', songmid: 'mg-1' })) }),
+      row({ source: 'kg', songmid: 'kg-1', data: JSON.stringify(mi({ source: 'kg', songmid: 'kg-1' })) }),
+      row({ source: 'kw', songmid: 'kw-1', data: JSON.stringify(mi({ source: 'kw', songmid: 'kw-1' })) }),
+    ])
+    const { candidates } = await findAlternatives(mi({ source: 'tx', songmid: 'tx-1' }))
+    expect(candidates.map(c => c.source)).toEqual(['kw', 'kg', 'mg', 'wy'])
   })
 
   it('库内无副本时回退上游搜索', async () => {
@@ -90,12 +101,12 @@ describe('findAlternatives 本地优先', () => {
 
   it('上游搜索到候选时 origin 为 upstream', async () => {
     findManyMock.mockResolvedValue([])
-    searchMock.mockResolvedValueOnce({
-      list: [mi({ source: 'wy', songmid: 'wy-9' })],
-    })
+    searchMock.mockImplementation(async (platform: string) => ({
+      list: [mi({ source: platform, songmid: `${platform}-9` })],
+    }))
     const { candidates, origin } = await findAlternatives(mi())
     expect(origin).toBe('upstream')
-    expect(candidates.map(c => c.source)).toEqual(['wy'])
+    expect(candidates.map(c => c.source)).toEqual(['tx', 'kg', 'mg', 'wy'])
     expect(candidates[0].intervalMatched).toBe(true)
   })
 
@@ -117,6 +128,38 @@ describe('findAlternatives 本地优先', () => {
     expect(candidates).toEqual([])
     expect(findManyMock).not.toHaveBeenCalled()
     expect(searchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('findAlternativesForPlatforms 复合源成员解析', () => {
+  beforeEach(() => {
+    findManyMock.mockReset()
+    searchMock.mockReset()
+    clearToggleCache()
+  })
+
+  it('本地有点名平台就直接用，只给缺失平台搜上游', async () => {
+    findManyMock.mockResolvedValue([row()])
+    searchMock.mockImplementation(async (platform: string) => ({
+      list: platform === 'kg' ? [mi({ source: 'kg', songmid: 'kg-9' })] : [],
+    }))
+
+    const candidates = await findAlternativesForPlatforms(mi(), ['wy', 'kg'])
+    expect(candidates.map(item => item.source)).toEqual(['kg', 'wy'])
+    expect(searchMock).toHaveBeenCalledTimes(1)
+    expect(searchMock.mock.calls[0][0]).toBe('kg')
+  })
+
+  it('同一首歌同一平台集合重复解析命中缓存，不再打上游', async () => {
+    findManyMock.mockResolvedValue([])
+    searchMock.mockImplementation(async (platform: string) => ({
+      list: [mi({ source: platform, songmid: `${platform}-9` })],
+    }))
+
+    await findAlternativesForPlatforms(mi(), ['wy', 'kg'])
+    const calls = searchMock.mock.calls.length
+    await findAlternativesForPlatforms(mi(), ['kg', 'wy'])
+    expect(searchMock.mock.calls.length).toBe(calls)
   })
 })
 

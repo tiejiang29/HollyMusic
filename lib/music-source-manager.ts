@@ -7,13 +7,15 @@
 import path from 'path'
 import fs from 'fs'
 import crypto from 'crypto'
-import type { MusicInfo, QualityType, HealthStatus, SourceInfo } from './types/music'
+import type { MusicInfo, QualityType, HealthStatus, SourceInfo, SourceType } from './types/music'
 import { ConfigValidator } from './config-validator'
 import { logger } from './logger'
 import { decodeLyricEntities } from './server/lyric-decode'
 import { normalizeStructuredLyricText } from './server/lyric-normalize'
-import { findBestAlternative } from './services/source-toggle'
+import { findBestAlternative, findAlternativesForPlatforms } from './services/source-toggle'
 import { sourceHealth, isContentMiss, type ResolveOutcome } from './server/source-health'
+import type { CompositeMember, CrossPlatformMode } from './services/composite-source'
+import { getApiRequestPolicy, recordRuntimeTrace, type ApiRequestPolicy, type RuntimeApiLane } from './services/api-catalog'
 
 /** 换源元信息：本次取址发生跨平台自动换源时填充，供 API 层透出给前端展示 */
 export interface SourceToggleInfo {
@@ -38,10 +40,41 @@ function isTrustworthyUrl(url: string): boolean {
   return blockedNetworkReason(url) === null
 }
 
+async function* completionOrder<T>(tasks: Promise<T>[]): AsyncGenerator<{ value?: T; error?: unknown }> {
+  const pending = new Map<number, Promise<{ index: number; value?: T; error?: unknown }>>()
+  tasks.forEach((task, index) => {
+    pending.set(index, task.then(
+      value => ({ index, value }),
+      error => ({ index, error }),
+    ))
+  })
+  while (pending.size > 0) {
+    const settled = await Promise.race(pending.values())
+    pending.delete(settled.index)
+    yield settled
+  }
+}
+
+function lanesFromError(error: unknown): BackendLaneTrace[] {
+  if (!error || typeof error !== 'object' || !('lxTrace' in error)) return []
+  const trace = (error as { lxTrace?: { lanes?: BackendLaneTrace[] } }).lxTrace
+  return trace?.lanes || []
+}
+
 /** 音源 slot 代理（子进程或 inline 直连），使用面与 LXEnvironmentSimulator 对齐 */
+type BackendLaneTrace = RuntimeApiLane
+type BackendLaneIdentity = Pick<RuntimeApiLane, 'laneId' | 'endpoint' | 'keyHash'>
+
 interface SourceSlot {
   loadScript(scriptPath: string): Promise<SourceInfo>
   getMusicUrl(source: string, musicInfo: MusicInfo, quality?: string): Promise<string>
+  getMusicUrlWithTrace?(
+    source: string,
+    musicInfo: MusicInfo,
+    quality?: string,
+    options?: ApiRequestPolicy,
+  ): Promise<{ url: string; usedLanes: BackendLaneTrace[]; traceId?: string }>
+  markBackendLanesBad?(lanes: BackendLaneIdentity[], reason: string): Promise<{ marked: number }> | { marked: number }
   getLyric(source: string, musicInfo: MusicInfo): Promise<unknown>
   getPic(...args: unknown[]): Promise<unknown>
   dispose?(): Promise<void> | void
@@ -479,7 +512,7 @@ export class MusicSourceManager {
     musicInfo: MusicInfo,
     requestedQuality: QualityType = '320k',
     ctx?: { toggle?: SourceToggleInfo | null; excludeProviders?: ReadonlySet<string>; budgets?: ResolveBudgets }
-  ): Promise<{ url: string; provider: string | null; platform: string | null }> {
+  ): Promise<{ url: string; provider: string | null; platform: string | null; usedLanes: BackendLaneTrace[] }> {
     try {
       return await this._getMusicUrlSamePlatform(
         musicInfo,
@@ -526,6 +559,244 @@ export class MusicSourceManager {
    * 测量范围改成按脚本声明之后，`pt` 闸门照样把 32 格拦在出网之前（`latencyMs=0`）。
    * 派活侧照旧由 `pt` 说了算（`eligibleFor` 那道没动），所以改的只是"看得见什么"。
    */
+  async markBackendLanesBad(provider: string, lanes: BackendLaneIdentity[], reason: string): Promise<void> {
+    const instance = this.instances.find(item => item.config.name === provider)
+    if (!instance || typeof instance.simulator.markBackendLanesBad !== 'function') return
+    await instance.simulator.markBackendLanesBad(lanes, reason)
+  }
+
+  private async attemptCandidate(
+    instance: SimulatorInstance,
+    musicInfo: MusicInfo,
+    quality: QualityType,
+    timeoutMs: number,
+    apiPolicy: ApiRequestPolicy,
+  ): Promise<{ url: string; provider: string; platform: string; usedLanes: BackendLaneTrace[]; traceId?: string } | null> {
+    const sourceConfig = instance.sourceInfo?.sources[musicInfo.source]
+    if (!sourceConfig?.actions.includes('musicUrl')) return null
+    if (!sourceConfig.qualitys.includes(quality) || !musicInfo._types[quality]) return null
+    sourceHealth.claimProbe(instance.config.name, musicInfo.source)
+    const started = Date.now()
+    try {
+      const traced = typeof instance.simulator.getMusicUrlWithTrace === 'function'
+        ? await this.withTimeout(
+            instance.simulator.getMusicUrlWithTrace(musicInfo.source, musicInfo, quality, apiPolicy),
+            timeoutMs,
+            `获取音乐URL超时: ${instance.config.name} - ${quality}`,
+          )
+        : {
+            url: await this.withTimeout(
+              instance.simulator.getMusicUrl(musicInfo.source, musicInfo, quality),
+              timeoutMs,
+              `获取音乐URL超时: ${instance.config.name} - ${quality}`,
+            ),
+            usedLanes: [],
+          }
+      void recordRuntimeTrace({ lanes: traced.usedLanes || [] }, instance.config.name)
+        .catch(error => logger.warn('[api-catalog] 写入接口目录失败:', error))
+      const tookMs = Date.now() - started
+      const url = traced.url
+      if (!url || typeof url !== 'string' || !url.trim()) {
+        sourceHealth.recordResolve(instance.config.name, musicInfo.source, 'no-address', tookMs)
+        return null
+      }
+      if (!isTrustworthyUrl(url)) {
+        sourceHealth.recordResolve(instance.config.name, musicInfo.source, 'ssrf', tookMs, '返回私网/非 http(s) 地址')
+        return null
+      }
+      sourceHealth.recordResolve(instance.config.name, musicInfo.source, 'ok', tookMs)
+      return { url, provider: instance.config.name, platform: musicInfo.source, usedLanes: traced.usedLanes || [], traceId: traced.traceId }
+    } catch (error) {
+      const tookMs = Date.now() - started
+      const message = error instanceof Error ? error.message : String(error)
+      const failedLanes = lanesFromError(error)
+      if (failedLanes.length > 0) {
+        void recordRuntimeTrace({ lanes: failedLanes }, instance.config.name)
+          .catch(writeError => logger.warn('[api-catalog] 写入失败接口目录失败:', writeError))
+      }
+      const timedOut = error instanceof SourceTimeoutError
+      const outcome: ResolveOutcome = !timedOut && isContentMiss(message) ? 'no-address' : timedOut ? 'timeout' : 'error'
+      sourceHealth.recordResolve(instance.config.name, musicInfo.source, outcome, tookMs, message.slice(0, 120))
+      return null
+    }
+  }
+
+  async probeSourceInterface(
+    sourceName: string,
+    musicInfo: MusicInfo,
+    quality: QualityType,
+    interfaceId: string,
+  ): Promise<{ url: string | null; usedLanes: BackendLaneTrace[]; latencyMs: number; error: string | null }> {
+    const instance = this.instances.find(item => item.initialized && item.config.name === sourceName)
+    if (!instance) throw new Error('音源未加载或已停用')
+    const sourceConfig = instance.sourceInfo?.sources[musicInfo.source]
+    if (!sourceConfig?.actions.includes('musicUrl')) throw new Error('该音源不支持此平台的 musicUrl')
+    const started = Date.now()
+    try {
+      const result = await this.withTimeout(
+        instance.simulator.getMusicUrlWithTrace!(musicInfo.source, musicInfo, quality, { disabledInterfaceIds: [], onlyInterfaceId: interfaceId }),
+        15_000,
+        '单接口测试超时',
+      )
+      return {
+        url: typeof result.url === 'string' && result.url.trim() ? result.url : null,
+        usedLanes: result.usedLanes || [],
+        latencyMs: Date.now() - started,
+        error: null,
+      }
+    } catch (error) {
+      const trace = error && typeof error === 'object' && 'lxTrace' in error
+        ? (error as { lxTrace?: { lanes?: BackendLaneTrace[] } }).lxTrace
+        : null
+      return {
+        url: null,
+        usedLanes: trace?.lanes || [],
+        latencyMs: Date.now() - started,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  async *getMusicUrlCandidates(
+    musicInfo: MusicInfo,
+    requestedQuality: QualityType,
+    opts: {
+      excludeProviders?: ReadonlySet<string>
+      excludeLanes?: ReadonlySet<string>
+      width?: number
+      deadline?: number
+      budgets?: ResolveBudgets
+      members?: readonly CompositeMember[]
+      crossPlatformMode?: CrossPlatformMode
+    } = {},
+  ): AsyncGenerator<{ url: string; provider: string; platform: string; usedLanes: BackendLaneTrace[]; traceId?: string }> {
+    const budgets = this.budgetsFor(opts.budgets)
+    const deadline = opts.deadline || Date.now() + budgets.totalMs
+    const width = Math.max(1, Math.min(opts.width || 6, 16))
+    const crossPlatformMode = opts.crossPlatformMode ?? 'fallback'
+    const apiPolicy = await getApiRequestPolicy()
+    type CandidateTarget = { instance: SimulatorInstance; musicInfo: MusicInfo }
+
+    const buildTargets = (
+      members: readonly CompositeMember[],
+      alternatives: Map<SourceType, MusicInfo[]>,
+    ): CandidateTarget[] => {
+      const targets: CandidateTarget[] = []
+      for (const member of members) {
+        const instance = this.instances.find(item => item.initialized && item.config.name === member.sourceName)
+        if (!instance) continue
+        if (member.platform === musicInfo.source && opts.excludeProviders?.has(instance.config.name)) continue
+        if (this.eligibleFor([instance], member.platform).length === 0) continue
+        const supportsQuality = instance.sourceInfo?.sources[member.platform]?.qualitys.includes(requestedQuality) === true
+        if (!supportsQuality) continue
+        const targetInfos = member.platform === musicInfo.source ? [musicInfo] : alternatives.get(member.platform) || []
+        for (const targetInfo of targetInfos) {
+          if (!targetInfo._types?.[requestedQuality]) continue
+          targets.push({ instance, musicInfo: targetInfo })
+        }
+      }
+      return targets
+    }
+
+    const resolveCrossTargets = async (members: readonly CompositeMember[]): Promise<{
+      targets: CandidateTarget[]
+      alternatives: Map<SourceType, MusicInfo[]>
+    }> => {
+      const crossPlatforms = [...new Set(members.map(member => member.platform))]
+      if (crossPlatforms.length === 0 || Date.now() >= deadline) return { targets: [], alternatives: new Map() }
+      const alternatives = new Map<SourceType, MusicInfo[]>()
+      try {
+        const candidates = await this.withTimeout(
+          findAlternativesForPlatforms(musicInfo, crossPlatforms),
+          Math.max(250, deadline - Date.now()),
+          '跨平台同款搜索超时',
+        )
+        for (const candidate of candidates) {
+          const list = alternatives.get(candidate.source) || []
+          list.push(candidate.musicInfo)
+          alternatives.set(candidate.source, list)
+        }
+      } catch (error) {
+        logger.warn('[composite] 跨平台同款搜索失败，继续使用原平台成员:', error)
+      }
+      return { targets: buildTargets(members, alternatives), alternatives }
+    }
+
+    const activeTargets = (targets: CandidateTarget[]): CandidateTarget[] => {
+      const byPlatform = new Map<SourceType, CandidateTarget[]>()
+      for (const target of targets) {
+        const list = byPlatform.get(target.musicInfo.source) || []
+        list.push(target)
+        byPlatform.set(target.musicInfo.source, list)
+      }
+      const active = new Set<CandidateTarget>()
+      for (const platformTargets of byPlatform.values()) {
+        const cooled = new Set<string>()
+        for (const target of platformTargets) {
+          if (platformTargets.length - cooled.size <= 1) break
+          if (sourceHealth.coolStatus(target.instance.config.name, target.musicInfo.source).skip) {
+            cooled.add(target.instance.config.name)
+          }
+        }
+        for (const target of platformTargets) {
+          if (!cooled.has(target.instance.config.name)) active.add(target)
+        }
+      }
+      return targets.filter(target => active.has(target))
+    }
+
+    const seenLanes = new Set(opts.excludeLanes || [])
+    const attemptCandidate = (target: CandidateTarget) => this.attemptCandidate(
+      target.instance,
+      target.musicInfo,
+      requestedQuality,
+      Math.max(250, Math.min(budgets.perSourceMs, deadline - Date.now())),
+      apiPolicy,
+    )
+    const runTargets = async function* (targets: CandidateTarget[]) {
+      const orderedTargets = activeTargets(targets)
+      for (let offset = 0; offset < orderedTargets.length; offset += width) {
+        if (Date.now() >= deadline) return
+        const wave = orderedTargets.slice(offset, offset + width)
+        const tasks = wave.map(attemptCandidate)
+        for await (const settled of completionOrder(tasks)) {
+          const candidate = settled.value
+          if (!candidate) continue
+          const freshLanes = candidate.usedLanes.filter(lane => !seenLanes.has(lane.laneId))
+          if (candidate.usedLanes.length > 0 && freshLanes.length === 0) continue
+          for (const lane of freshLanes) seenLanes.add(lane.laneId)
+          yield { ...candidate, usedLanes: freshLanes }
+        }
+      }
+    }
+
+    if (!opts.members?.length) {
+      const targets = this.eligibleFor(
+        this.instances.filter(item => item.initialized),
+        musicInfo.source,
+        opts.excludeProviders,
+      ).map(instance => ({ instance, musicInfo }))
+      yield* runTargets(targets)
+      return
+    }
+
+    const originalMembers = opts.members.filter(member => member.platform === musicInfo.source)
+    const crossMembers = opts.members.filter(member => member.platform !== musicInfo.source)
+    if (crossPlatformMode === 'parallel') {
+      const { alternatives } = await resolveCrossTargets(crossMembers)
+      const targets = buildTargets(opts.members, alternatives)
+      yield* runTargets(targets)
+      return
+    }
+
+    const originalTargets = buildTargets(originalMembers, new Map())
+    if (originalTargets.length > 0) yield* runTargets(originalTargets)
+    if (crossMembers.length > 0) {
+      const { targets: crossTargets } = await resolveCrossTargets(crossMembers)
+      yield* runTargets(crossTargets)
+    }
+  }
+
   async probeSourceUrl(
     sourceName: string,
     musicInfo: MusicInfo,
@@ -582,7 +853,7 @@ export class MusicSourceManager {
     requestedQuality: QualityType = '320k',
     excludeProviders?: ReadonlySet<string>,
     budgetOverride?: ResolveBudgets
-  ): Promise<{ url: string; provider: string | null; platform: string | null }> {
+  ): Promise<{ url: string; provider: string | null; platform: string | null; usedLanes: BackendLaneTrace[] }> {
     const budgets = this.budgetsFor(budgetOverride)
     // 在获取 URL 时检查配置是否变更
     if (this.initialized && this.checkConfigChanged()) {
@@ -595,6 +866,7 @@ export class MusicSourceManager {
     }
 
     let availableInstances = this.instances.filter(i => i.initialized)
+    const apiPolicy = await getApiRequestPolicy()
 
     // 如果当前没有可用实例，尝试重新加载配置并初始化一次
     if (availableInstances.length === 0) {
@@ -698,11 +970,23 @@ export class MusicSourceManager {
           )
 
           // 单次调用加超时（洛雪脚本挂起时不阻塞整个请求），并被单源/总预算夹住
-          const url = await this.withTimeout(
-            instance.simulator.getMusicUrl(musicInfo.source, musicInfo, quality),
-            callTimeoutMs,
-            `获取音乐URL超时: ${instance.config.name} - ${quality}`,
-          )
+          const traced = typeof instance.simulator.getMusicUrlWithTrace === 'function'
+            ? await this.withTimeout(
+                instance.simulator.getMusicUrlWithTrace(musicInfo.source, musicInfo, quality, apiPolicy),
+                callTimeoutMs,
+                `获取音乐URL超时: ${instance.config.name} - ${quality}`,
+              )
+            : {
+                url: await this.withTimeout(
+                  instance.simulator.getMusicUrl(musicInfo.source, musicInfo, quality),
+                  callTimeoutMs,
+                  `获取音乐URL超时: ${instance.config.name} - ${quality}`,
+                ),
+                usedLanes: [],
+              }
+          void recordRuntimeTrace({ lanes: traced.usedLanes || [] }, instance.config.name)
+            .catch(error => logger.warn('[api-catalog] 写入接口目录失败:', error))
+          const url = traced.url
           const tookMs = Date.now() - attemptAt
 
           if (url && typeof url === 'string' && url.trim()) {
@@ -719,13 +1003,18 @@ export class MusicSourceManager {
             )
             // 注意这只说明「拿到了地址」；到底能不能播由 audio-serve 的字节段判定入账
             sourceHealth.recordResolve(instance.config.name, musicInfo.source, 'ok', tookMs)
-            return { url, provider: instance.config.name, platform: musicInfo.source }
+            return { url, provider: instance.config.name, platform: musicInfo.source, usedLanes: traced.usedLanes || [] }
           }
           // 返回空地址：多半是该源没有这首歌的版权，属正常事件，不计坏
           sourceHealth.recordResolve(instance.config.name, musicInfo.source, 'no-address', tookMs)
         } catch (error) {
           const tookMs = Date.now() - attemptAt
           const message = error instanceof Error ? error.message : String(error)
+          const failedLanes = lanesFromError(error)
+          if (failedLanes.length > 0) {
+            void recordRuntimeTrace({ lanes: failedLanes }, instance.config.name)
+              .catch(writeError => logger.warn('[api-catalog] 写入失败接口目录失败:', writeError))
+          }
           // 到预算就是到预算，看身份不看时长
           const timedOut = error instanceof SourceTimeoutError
           // 源在说"这首歌我没有"而不是"我不行"：不少脚本对没版权是抛错而非返回空地址，

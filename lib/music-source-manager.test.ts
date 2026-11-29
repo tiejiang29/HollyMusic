@@ -14,21 +14,31 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // 跨平台换源会打 DB 与搜索，这里全部屏蔽：本测试只关心同平台瀑布的预算行为
 vi.mock('./services/source-toggle', () => ({
   findBestAlternative: vi.fn(async () => null),
+  findAlternativesForPlatforms: vi.fn(async () => []),
 }))
 vi.mock('./logger', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }))
+vi.mock('./services/api-catalog', () => ({
+  getApiRequestPolicy: vi.fn(async () => ({ disabledInterfaceIds: [] })),
+  recordRuntimeTrace: vi.fn(async () => {}),
+}))
 
 const { MusicSourceManager, readUrlBudgets, readSpeakerUrlBudgets, SourceTimeoutError } = await import('./music-source-manager')
 const { sourceHealth } = await import('./server/source-health')
+const { findAlternativesForPlatforms } = await import('./services/source-toggle')
+const { getApiRequestPolicy, recordRuntimeTrace } = await import('./services/api-catalog')
 const { logger } = await import('./logger')
 import type { SimulatorInstance } from './music-source-manager'
 
 beforeEach(() => {
   sourceHealth.reset()
+  vi.mocked(findAlternativesForPlatforms).mockReset().mockResolvedValue([])
+  vi.mocked(recordRuntimeTrace).mockClear()
 })
 
 const QUALITIES = ['128k', '320k', 'flac', 'flac24bit']
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** 造一个已初始化的假音源：只有 getMusicUrl 行为可定制 */
 function fakeSource(
@@ -378,6 +388,45 @@ describe('周测取址不受 pt 拦（pt 只管派活，不能拿来筛题目）
   })
 })
 
+describe('单接口调用的策略与证据隔离', () => {
+  it('只传目标接口身份，不写播放健康账本', async () => {
+    const call = vi.fn(async () => ({ url: 'https://ok/target.flac', usedLanes: [{ interfaceId: 'a'.repeat(24) }] }))
+    const instance = fakeSource('单测源', async () => 'https://unused')
+    instance.simulator.getMusicUrlWithTrace = call as never
+    const manager = managerWith([instance], {})
+    const result = await manager.probeSourceInterface('单测源', musicInfo, '320k', 'a'.repeat(24))
+    expect(call).toHaveBeenCalledWith('kw', musicInfo, '320k', {
+      disabledInterfaceIds: [], onlyInterfaceId: 'a'.repeat(24),
+    })
+    expect(result).toMatchObject({ url: 'https://ok/target.flac', error: null })
+    expect(sourceHealth.view('单测源', 'kw')).toBeNull()
+  })
+
+  it('脚本抛错时也保留已观察接口，失败接口不会从目录消失', async () => {
+    const lane = {
+      laneId: 'a'.repeat(24), interfaceId: 'a'.repeat(24), dedupeKey: 'd'.repeat(24),
+      endpoint: 'https://api.example.com/fail', method: 'GET', requestShapeHash: 's'.repeat(24), keyHash: null,
+    }
+    const instance = fakeSource('失败源', async () => 'https://unused')
+    instance.simulator.getMusicUrlWithTrace = vi.fn(async () => {
+      throw Object.assign(new Error('业务失败'), { lxTrace: { lanes: [lane] } })
+    }) as never
+    const manager = managerWith([instance], {})
+    await expect(manager.getMusicUrlWithProvider(musicInfo, '320k')).rejects.toThrow()
+    expect(recordRuntimeTrace).toHaveBeenCalledWith({ lanes: [lane] }, '失败源')
+  })
+
+  it('真实瀑布读取停用策略并传给脚本', async () => {
+    vi.mocked(getApiRequestPolicy).mockResolvedValueOnce({ disabledInterfaceIds: ['a'.repeat(24)] })
+    const call = vi.fn(async () => ({ url: 'https://ok/target.flac', usedLanes: [] }))
+    const instance = fakeSource('白名单源', async () => 'https://unused')
+    instance.simulator.getMusicUrlWithTrace = call as never
+    const manager = managerWith([instance], {})
+    await manager.getMusicUrlWithProvider(musicInfo, '320k')
+    expect(call).toHaveBeenCalledWith('kw', musicInfo, '320k', { disabledInterfaceIds: ['a'.repeat(24)] })
+  })
+})
+
 /**
  * 按调用路径覆盖取址预算（音箱那一条）。
  *
@@ -516,5 +565,254 @@ describe('按调用路径覆盖取址预算', () => {
     expect(r.provider).toBe('后面的好源')
     expect(hangCalls()).toBe(1)
     expect(vi.mocked(logger.warn).mock.calls.some(c => String(c[0]).includes('已抬到下限'))).toBe(true)
+  })
+})
+
+describe('候选流并发波', () => {
+  it('跨平台成员先解析同款，再用该平台 MusicInfo 取址；原平台排除不连坐', async () => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const wyInfo = { ...musicInfo, source: 'wy', songmid: 'wy-1' } as never
+    vi.mocked(findAlternativesForPlatforms).mockResolvedValue([
+      { musicInfo: wyInfo, source: 'wy', intervalMatched: true },
+    ])
+    const manager = managerWith(
+      [fakeSource('跨平台源', async () => 'https://example.com/wy.flac', 'wy')],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [{ sourceName: '跨平台源', platform: 'wy' }],
+      excludeProviders: new Set(['跨平台源']),
+      width: 2,
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+
+    expect(findAlternativesForPlatforms).toHaveBeenCalledWith(txInfo, ['wy'])
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ provider: '跨平台源', platform: 'wy', url: 'https://example.com/wy.flac' })
+  })
+
+  it.each(['fallback', 'parallel'] as const)('跨平台同款按请求音质筛选：首候选缺档时用后续候选（%s）', async mode => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const lowInfo = {
+      ...musicInfo,
+      source: 'wy',
+      songmid: 'wy-low',
+      types: [{ type: '128k', size: '1MB' }],
+      _types: { '128k': { size: '1MB' } },
+    } as never
+    const highInfo = { ...musicInfo, source: 'wy', songmid: 'wy-high' } as never
+    vi.mocked(findAlternativesForPlatforms).mockResolvedValue([
+      { musicInfo: lowInfo, source: 'wy', intervalMatched: true },
+      { musicInfo: highInfo, source: 'wy', intervalMatched: true },
+    ])
+    let calls = 0
+    const manager = managerWith(
+      [fakeSource('网易源', async () => {
+        calls++
+        return 'https://example.com/wy-high.flac'
+      }, 'wy')],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [{ sourceName: '网易源', platform: 'wy' }],
+      crossPlatformMode: mode,
+      width: 2,
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+
+    expect(calls).toBe(1)
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ provider: '网易源', platform: 'wy', url: 'https://example.com/wy-high.flac' })
+  })
+
+  it('同一平台多首同款都支持请求音质时全部保留，不再只取第一首', async () => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const firstInfo = { ...musicInfo, source: 'wy', songmid: 'wy-first' } as never
+    const secondInfo = { ...musicInfo, source: 'wy', songmid: 'wy-second' } as never
+    vi.mocked(findAlternativesForPlatforms).mockResolvedValue([
+      { musicInfo: firstInfo, source: 'wy', intervalMatched: true },
+      { musicInfo: secondInfo, source: 'wy', intervalMatched: true },
+    ])
+    let calls = 0
+    const manager = managerWith(
+      [fakeSource('网易源', async () => `https://example.com/wy-${++calls}.flac`, 'wy')],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [{ sourceName: '网易源', platform: 'wy' }],
+      crossPlatformMode: 'fallback',
+      width: 2,
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+
+    expect(calls).toBe(2)
+    expect(results.map(item => item.url).sort()).toEqual([
+      'https://example.com/wy-1.flac',
+      'https://example.com/wy-2.flac',
+    ])
+  })
+
+  it('点名的跨平台没有同款时跳过，不拿原平台歌曲冒充', async () => {
+    const manager = managerWith(
+      [fakeSource('跨平台源', async () => 'https://example.com/wy.flac', 'wy')],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates({ ...musicInfo, source: 'tx' } as never, 'flac', {
+      members: [{ sourceName: '跨平台源', platform: 'wy' }],
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+    expect(results).toEqual([])
+  })
+
+  it('延时兜底：原平台首个候选可用时，不搜跨平台同款', async () => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const manager = managerWith(
+      [fakeSource('腾讯源', async () => 'https://example.com/tx.flac', 'tx')],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [
+        { sourceName: '腾讯源', platform: 'tx' },
+        { sourceName: '网易源', platform: 'wy' },
+      ],
+      crossPlatformMode: 'fallback',
+      deadline: Date.now() + 2000,
+    })) {
+      expect(candidate.platform).toBe('tx')
+      break
+    }
+    expect(findAlternativesForPlatforms).not.toHaveBeenCalled()
+  })
+
+  it('延时兜底：原平台候选走完后才搜同款并让跨平台成员上场', async () => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const wyInfo = { ...musicInfo, source: 'wy', songmid: 'wy-1' } as never
+    vi.mocked(findAlternativesForPlatforms).mockResolvedValue([
+      { musicInfo: wyInfo, source: 'wy', intervalMatched: true },
+    ])
+    const manager = managerWith(
+      [
+        fakeSource('腾讯源', async () => { throw new Error('播放地址解析失败') }, 'tx'),
+        fakeSource('网易源', async () => 'https://example.com/wy.flac', 'wy'),
+      ],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [
+        { sourceName: '腾讯源', platform: 'tx' },
+        { sourceName: '网易源', platform: 'wy' },
+      ],
+      crossPlatformMode: 'fallback',
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+    expect(findAlternativesForPlatforms).toHaveBeenCalledTimes(1)
+    expect(results.map(item => item.platform)).toEqual(['wy'])
+  })
+
+  it('延时兜底：严格按 TX 取址 → 同款搜索 → WY 取址 的顺序执行', async () => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const wyInfo = { ...musicInfo, source: 'wy', songmid: 'wy-1' } as never
+    const events: string[] = []
+    vi.mocked(findAlternativesForPlatforms).mockImplementation(async () => {
+      events.push('search')
+      return [{ musicInfo: wyInfo, source: 'wy', intervalMatched: true }]
+    })
+    const manager = managerWith(
+      [
+        fakeSource('腾讯源', async () => {
+          events.push('tx')
+          throw new Error('播放地址解析失败')
+        }, 'tx'),
+        fakeSource('网易源', async () => {
+          events.push('wy')
+          return 'https://example.com/wy.flac'
+        }, 'wy'),
+      ],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [
+        { sourceName: '腾讯源', platform: 'tx' },
+        { sourceName: '网易源', platform: 'wy' },
+      ],
+      crossPlatformMode: 'fallback',
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+
+    expect(events).toEqual(['tx', 'search', 'wy'])
+    expect(results.map(item => item.platform)).toEqual(['wy'])
+  })
+
+  it('同时竞价：显式 parallel 时先解析跨平台同款，再统一分波', async () => {
+    const txInfo = { ...musicInfo, source: 'tx', songmid: 'tx-1' } as never
+    const wyInfo = { ...musicInfo, source: 'wy', songmid: 'wy-1' } as never
+    vi.mocked(findAlternativesForPlatforms).mockResolvedValue([
+      { musicInfo: wyInfo, source: 'wy', intervalMatched: true },
+    ])
+    const manager = managerWith(
+      [
+        fakeSource('腾讯源', async () => 'https://example.com/tx.flac', 'tx'),
+        fakeSource('网易源', async () => 'https://example.com/wy.flac', 'wy'),
+      ],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(txInfo, 'flac', {
+      members: [
+        { sourceName: '腾讯源', platform: 'tx' },
+        { sourceName: '网易源', platform: 'wy' },
+      ],
+      crossPlatformMode: 'parallel',
+      width: 2,
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+    expect(findAlternativesForPlatforms).toHaveBeenCalledTimes(1)
+    expect(results.map(item => item.platform).sort()).toEqual(['tx', 'wy'])
+  })
+
+  it('波内按完成顺序产出，慢的高优先级源不挡住快的低优先级源', async () => {
+    const instances = [
+      fakeSource('慢源', async () => {
+        await sleep(80)
+        return 'https://example.com/slow.mp3'
+      }),
+      fakeSource('快源', async () => 'https://example.com/fast.mp3'),
+    ]
+    const manager = managerWith(instances, { urlMs: 1000, perSourceMs: 500, totalMs: 2000 })
+    const providers: string[] = []
+    for await (const candidate of manager.getMusicUrlCandidates(musicInfo, 'flac', { width: 2, deadline: Date.now() + 2000 })) {
+      providers.push(candidate.provider)
+    }
+    expect(providers[0]).toBe('快源')
+    expect(providers).toContain('慢源')
+  })
+
+  it('波宽 6：前 6 只同时出手，第 7 只等第一波落定后才开始', async () => {
+    let active = 0
+    let maxActive = 0
+    const instances = Array.from({ length: 7 }, (_, index) => fakeSource('候选' + index, async () => {
+      active++
+      maxActive = Math.max(maxActive, active)
+      await sleep(40)
+      active--
+      return `https://example.com/${index}.mp3`
+    }))
+    const manager = managerWith(instances, { urlMs: 1000, perSourceMs: 500, totalMs: 2000, countBudgetTimeoutAsBad: true })
+    const results: string[] = []
+    for await (const candidate of manager.getMusicUrlCandidates(musicInfo, 'flac', { width: 6, deadline: Date.now() + 2000 })) {
+      results.push(candidate.url)
+    }
+    expect(maxActive).toBe(6)
+    expect(results).toHaveLength(7)
   })
 })

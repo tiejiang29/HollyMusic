@@ -16,10 +16,10 @@ vi.mock('@/lib/logger', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }))
 
-const { listSourcesWithStatus, addSource, deleteScript, importSubscription, replaceInConfigList, SourceSubscriptionError, _setRunnerClientForTest } = await import('./source-manager-service')
+const { listSourcesWithStatus, addSource, deleteScript, importSubscription, replaceInConfigList, SourceSubscriptionError, _setRunnerClientForTest, validateScriptContent } = await import('./source-manager-service')
 
 /** 假的执行通道：一旦被告知"开始校验脚本"，就说明 sha 那道门没拦住 —— 直接让它报错 */
-const validateScriptMock = vi.hoisted(() => vi.fn(async () => {
+const validateScriptMock = vi.hoisted(() => vi.fn(async (): Promise<{ ok: boolean; sourceInfo?: Record<string, unknown>; error?: string }> => {
   throw new Error('不该执行到这一步（脚本本该在复验 blob sha 时就被拒掉）')
 }))
 const { sourceHealth } = await import('@/lib/server/source-health')
@@ -115,6 +115,38 @@ describe('脚本路径必须限定在 custom-sources 内', () => {
 
   it('不存在的 .js 路径不报错（保持 best-effort 语义），但越界路径也不会被当成不存在而静默放过', async () => {
     await expect(deleteScript('custom-sources/__does-not-exist__.js')).resolves.toBeUndefined()
+  })
+})
+
+describe('脚本预校验要求 sources 声明', () => {
+  beforeEach(() => {
+    validateScriptMock.mockReset()
+    _setRunnerClientForTest({ mode: 'process', validateScript: validateScriptMock })
+  })
+
+  afterEach(() => {
+    _setRunnerClientForTest(null)
+  })
+
+  it('旧式 source 声明不能通过，避免上传后音源管理器读不到 sources', async () => {
+    validateScriptMock.mockResolvedValue({ ok: true, sourceInfo: { status: true, source: { tx: 1 } } })
+    const result = await validateScriptContent('lx.send("inited", { status: true, source: { tx: 1 } })')
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('sources')
+  })
+
+  it('sources 空对象同样拒绝', async () => {
+    validateScriptMock.mockResolvedValue({ ok: true, sourceInfo: { sources: {} } })
+    const result = await validateScriptContent('lx.send("inited", { sources: {} })')
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('sources')
+  })
+
+  it('合法 sources 原样返回，不误伤正常脚本', async () => {
+    const sourceInfo = { sources: { wy: { name: '网易', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } }
+    validateScriptMock.mockResolvedValue({ ok: true, sourceInfo })
+    const result = await validateScriptContent('lx.send("inited", { sources: {} })')
+    expect(result).toEqual({ ok: true, sourceInfo })
   })
 })
 

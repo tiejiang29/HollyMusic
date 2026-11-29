@@ -132,7 +132,13 @@ API 路由层（app/api/**）        —— 参数校验、鉴权、响应包装
 
 ### 4.2 音源系统（核心）
 
-**音源脚本**：一个音源 = 一个洛雪 JS 脚本，声明自己支持的平台（kw/tx/mg/wy/kg）、音质（128k/320k/flac/flac24bit）和 actions（musicUrl/getLyric/getPic）。脚本运行在一个**常驻 runner 子进程**里，宿主通过 IPC 调用（`slot.create` / `slot.load` / `slot.call`），脚本崩溃由熔断器自动重启。
+**音源脚本**：一个音源 = 一个洛雪 JS 脚本，声明自己支持的平台（kw/tx/mg/wy/kg）、音质（128k/320k/flac/flac24bit）和 actions（musicUrl/getLyric/getPic）。脚本运行在一个**常驻 runner 子进程**里，宿主通过 IPC 调用（`slot.create` / `slot.load` / `slot.call`），脚本崩溃由熔断器自动重启。上传与订阅导入前都会在一次性沙箱里执行脚本，并要求 `inited.sources` 是非空对象；旧式 `inited.source`、空 `sources` 或格式不符会直接返回 `SCRIPT_INVALID`，不落盘、不写配置，避免随后运行时的 `Object.keys(undefined)` 把整个音源列表拖成 500。
+
+**后端 lane 追踪与负缓存（2026-11-25 新增）**：`lib/music-core/backend-registry.js` 把脚本每次 `lx.request` 归一到 `endpoint（host+path，剥 query）+ keyHash（凭据哈希）`，用 `AsyncLocalStorage` 绑定到当前 `平台×歌曲×音质×源名` 调用；`getMusicUrlWithTrace` 经 runner IPC 回传实际用过的 lane，原始 key 不进入 trace/日志。完全相同的在途请求（method+URL+headers+body）共用一次网络调用，各订阅者拿到独立响应包装，取消只解绑不中断共享请求。audio-serve 只在**高置信度假载荷/试听片段**被拒时，把对应 lane 在 `平台×歌曲×音质` 范围内拉黑 5 分钟；普通 HTTP/网络错误不触发 lane 负缓存，同接口不同 key 互不连坐。旧 `getMusicUrl` 返回值与行为不变。
+
+**`/api/audio` 候选流复合模式（2026-11-25，本地未部署）**：配置落 AppSetting 单键 `audioComposite` 并在进程内缓存（面板保存即更新），由“音源管理”页顶部的复合源面板维护；默认关闭、波宽 1，面板可调成员、波宽、低档兜底保留、单源取址、首字节与整链预算，一键关闭立即回到旧串行瀑布。成员形状是 `{sourceName, platform}`：原平台成员直接复用当前 MusicInfo；跨平台成员默认等原平台候选流走完后才按歌名/歌手/时长找同款并上场，避免误匹配提前抢胜，也可切到“从第一轮同时竞价”。跨平台同款本地优先、缺的平台才搜上游，按“原歌+平台集合”缓存 10 分钟/未命中 60 秒；同时长候选的同分平台顺序为腾讯→酷我→酷狗→咪咕→网易，网易刻意排最后。`music-source-manager.getMusicUrlCandidates` 按配置顺序分波，同 lane 只保留一个代表；audio-serve 按面板波宽同时打开候选首块，用容器嗅探、试听时长/声明大小和 `qualityFromBytes` 验收，第一个满足请求档的候选立即胜出。可播但低档的最优候选保留面板指定的 `holdMs`，期间等到高档就替换，否则直接交付已打开的 `reader/preReadChunks`，不重新取址。FLAC 魔数无法区分 16/24bit，因此 Hi-Res 请求遇到真 FLAC 即放行。胜者的 Content-Type/provider/platform 随 `OpenedUpstream` 返回并恢复，避免后试候选覆盖兜底流元数据。lane 观测只展示 `laneId/keyHash/endpoint`、HTTP 成功率、判坏次数与冷却剩余，不展示原始 key。2026-11-29 修正：跨平台同款不再每个平台只留第一首，而是保留多首并先按 `requestedQuality` 与音源 `qualitys` 过滤；所有兼容候选再进入并发波，避免第一首缺少请求音质时把后面的可用同款一起挡掉。
+
+**运行时接口目录与接口级启停（2026-11-26 新增，本地未部署）**：`lib/music-core/backend-registry.js` 在 lane 之上增加稳定的接口身份 `platform + endpoint + method + requestShapeHash + keyHash`。请求结构只哈希查询参数名、header 名和正文字段形状，不保存参数值；凭据仍只存哈希。`getMusicUrlWithTrace` 回传脚本调用次数、合并后的真实网络次数、HTTP 状态、Content-Type、body 类型、业务 code/msg 和是否带地址，manager 异步写入 `ApiInterface`，写库不阻塞播放。目录按配置音源名合并来源，以 `dedupeKey` 找同平台重复接口；面板支持筛选、批量启停和“每组保留首条”。停用身份由 `getApiRequestPolicy` 缓存 5 秒，经 IPC/`AsyncLocalStorage` 传入沙箱，在出网前阻断；未观察过的新接口默认放行，避免空目录误伤所有音源。单接口测试使用周测同套基准样本（可选歌曲与音质），只放行目标身份，前置登录/token 请求被阻断时记 `blocked`，不冒充接口失效；结果追加到 `ApiInterfaceProbe`，不写播放健康账本。请求合并键也修正为真正的稳定 JSON 哈希，避免不同对象请求都落成 `[object Object]` 而错误合并。
 
 **音源配置** `config/music-sources.json`，每条：`path`（脚本路径）、`name`、`pt`（平台白名单）、`enabled`、`priority`（数字越小越先被尝试）。管理端的启停/排序修改会**原子写回这个文件**（临时文件 + rename）并触发运行时热重载（配置 MD5 变化 → 重建音源实例）。订阅源（subscription）支持在线 URL 自动更新脚本。
 
@@ -249,6 +255,12 @@ apply（`music-sources.json` 只有一个原子写入者）。门槛**不对称*
 平台的出货数字各自留在依据里 —— 合并的是点击次数，不是证据。固化**只认 id**（值由服务端按这一刻
 重算，客户端挂着旧页面也写不进旧值），写前把配置原文存进 `AppSetting['source_advice_undo']`，
 撤销按字节还原，快照只留最近一份。
+
+音源管理页的交互顺序固定为「周测建议 → 音源列表 → 复合源 → 运行时接口目录」：建议卡支持全选，
+但全选只改变勾选，固化仍要二次确认。音源发现页的「启用音源发现」「搜索 GitHub 仓库」与
+「停更仓体检」三区都可折叠，且默认全部收起；候选区的「清空候选」
+会先确认，服务端 `{action:'clear'}` 只在没有发现/判级任务运行时执行，删除全部 `SourceCandidate`
+（包括已导入记录），已安装的音源、脚本与 `music-sources.json` 不受影响。
 
 **tx（QQ音乐）搜索要走 `zzc` 签名（2026-10-08）**：老的 `musicu.fcg` 对匿名请求已经不给结果——
 `DoSearchForQQMusicLite` 回子包 `code=2001/500003`，换 `Desktop/Mobile`、换 `ct=11/24`、补 `uin/guid`
@@ -576,6 +588,8 @@ UA 不必冒充客户端（实测我们那串老 UA 同样出 20 条）。tx 的
 | DELETE | `/api/admin/recommend/[uid]`、`/batch-remove`、`/clear-all` | 取消推荐 |
 | POST | `/api/admin/recommend/ai-filter`、`/ai-generate` | AI 辅助筛选 / AI 生成名单（只读建议，不写库） |
 | GET/POST | `/api/admin/recommend-tasks` | 推荐任务列表 / 创建（含 cancel/rerun/rollback 子接口） |
+| GET/PUT | `/api/admin/api-catalog` | 运行时接口目录 / 单事务批量启停（`updates: [{id, enabled}]`） |
+| GET/POST | `/api/admin/api-catalog/probe` | 每平台两首单测基准样本 / 单接口测试（同进程只跑一轮，冲突 409） |
 | GET/POST | `/api/admin/sources` | 音源配置列表 / 新增 |
 | GET/POST | `/api/admin/sources/probe` | 周测状态 / 立即跑一批周测（POST 返回 202） |
 | GET/POST | `/api/admin/source-advice` | 周测建议 / 固化所选（`action=apply`，只认 id）/ 撤销上次固化（`action=undo`，逐字节还原配置原文） |
@@ -763,12 +777,14 @@ Android / Subsonic 客户端走完全相同的 `/api/audio` 入口（Subsonic �
 | `AudioCache` | 磁盘缓存索引 | cacheKey、filePath、size、contentType、lastAccessAt（LRU 依据） |
 | `LibrarySong` | 本地音乐库登记 | dedupeKey（归一化歌名\|主歌手）、uid、quality、filePath、durationSec |
 | `RecommendTask` | AI 推荐任务 | status、progressJson、addedUids（支持回滚） |
+| `ApiInterface` | 运行时接口目录与启停选择 | platform、endpoint、method、requestShapeHash、dedupeKey、keyHash、sourcesJson、enabled、调用/网络/响应/地址计数、最近业务回包 |
+| `ApiInterfaceProbe` | 单接口测试历史（append-only） | interfaceId、source、platform、quality、songmid、outcome、latencyMs、HTTP/code/msg、urlHost、container、detail |
 
 ---
 
 ## 10. 测试与质量保障
 
-- **两套 vitest**：根目录（node 环境，`lib/**` + `app/**`，服务端）与 frontend（jsdom，hooks/components）。当前服务端 109 文件 / 1692 测试通过（3 skipped），前端 10 文件 / 71 测试通过。
+- **两套 vitest**：根目录（node 环境，`lib/**` + `app/**`，服务端）与 frontend（jsdom，hooks/components）；具体文件与用例数以 CI 实测为准。
 - **验证惯例**（每次改动后跑全）：`typecheck` → `lint`（0 error 基线）→ `vitest run` → `pnpm build`；关键改动另做真机探测脚本（起 dev 后 curl 全链路断言，跑完即删）。
 - **写用例时不要用"连一个没人监听的端口"来制造网络错误**：WSL mirrored 网络下 `127.0.0.1` 上没监听的端口**不回 RST、SYN 被静默丢弃**（裸 TCP 实测 10 秒毫无结果），这类断言在 Windows 上秒过、在 WSL 上挂到测试超时。要造错就**起一个真的在听、收到连接立刻 `socket.destroy()` 的服务**（两边都必然拿到 ECONNRESET / socket hang up），并且只断言"走到了错误分支"，不把具体错误码钉进正则。2026-10-16 就是照这条把 `lib/music-core/index.test.ts` 那条环境红改绿的。
 - 测试风格：接口测试 mock Prisma（图级替换），纯逻辑（嗅探/凭据/限速）直接单测；audio-serve 用临时目录 + mock fetch 流验证「跟随交付」语义。

@@ -68,7 +68,7 @@ const {
   shipmentOf, reopenCandidatesForRemovedSource,
   looksLikeObfuscatedSource,
   runDiscoveryDrain, requestDiscoveryStop, discoveryStatus,
-  startCandidateProbe, startCandidateProbeBatch, pruneOrphanCandidates, _setProbeGapForTest, _setRunnerForTest,
+  startCandidateProbe, startCandidateProbeBatch, pruneOrphanCandidates, clearDiscoveryCandidates, _setProbeGapForTest, _setRunnerForTest,
 } = await import('./source-discovery')
 const { gitBlobSha } = await import('@/lib/server/git-blob-sha')
 
@@ -192,10 +192,14 @@ beforeEach(() => {
   })
   prismaMock.sourceCandidate.count = vi.fn(async () => rows.filter(r => r.verdict === 'pending').length)
   // deleteMany 要真的把行从数组里摘掉，否则"清掉了"这句就只是断言一个返回数
-  prismaMock.sourceCandidate.deleteMany = vi.fn(async ({ where }: { where: { id: { in: number[] } } }) => {
-    const gone = new Set(where.id.in)
+  prismaMock.sourceCandidate.deleteMany = vi.fn(async ({ where }: { where?: { id?: { in: number[] } } }) => {
     const before = rows.length
-    rows = rows.filter(r => !gone.has(r.id))
+    if (where?.id?.in) {
+      const gone = new Set(where.id.in)
+      rows = rows.filter(r => !gone.has(r.id))
+    } else {
+      rows = []
+    }
     return { count: before - rows.length }
   })
 })
@@ -1335,6 +1339,33 @@ describe('pruneOrphanCandidates（清理已移除仓留下的候选）', () => {
 
     await expect(pruneOrphanCandidates()).rejects.toThrow(/先加回至少一个仓/)
     expect(rows.length).toBe(1)
+  })
+})
+
+describe('clearDiscoveryCandidates（清空发现候选）', () => {
+  it('所有状态一起清掉，包括已导入记录；不碰音源配置', async () => {
+    await enable(['a/b'])
+    seedSuspect({})
+    seedSuspect({ repo: 'old/c', state: 'stale' })
+    seedSuspect({ repo: 'old/d', state: 'imported', importedPath: 'custom-sources/已装源.js' })
+
+    await expect(clearDiscoveryCandidates()).resolves.toEqual({ cleared: 3 })
+    expect(rows).toEqual([])
+    expect(readConfigMock).not.toHaveBeenCalled()
+    expect(importSubscriptionMock).not.toHaveBeenCalled()
+  })
+
+  it('发现或判级还在跑时拒绝清空，免得删完又被写回', async () => {
+    await enable(['a/b'])
+    seedSuspect({ blobSha: gitBlobSha(FAKE_SOURCE_SCRIPT) })
+    vi.stubGlobal('fetch', stubRawFetch(FAKE_SOURCE_SCRIPT))
+    _setRunnerForTest(fakeRunner())
+
+    expect(startCandidateProbeBatch().started).toBe(true)
+    await expect(clearDiscoveryCandidates()).rejects.toThrow(/先停止并等它结束/)
+    expect(rows).toHaveLength(1)
+    await waitProbeBatch()
+    _setRunnerForTest(null)
   })
 })
 

@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import type { SourceAdvice } from '@/lib/api/admin-sources'
 
-const { adviceKindLabel, adviceRowText } = await import('@/components/admin/SourcesPanel')
+const { adviceKindLabel, adviceRowText, adviceSelectionAfterToggleAll } = await import('@/components/admin/SourcesPanel')
 
 describe('adviceKindLabel', () => {
   it('三种建议各有短标签，认不出的类型原样回（不崩）', () => {
@@ -21,5 +21,24 @@ describe('adviceRowText', () => {
   it('源名 · 动作｜依据 一行摆全', () => {
     expect(adviceRowText({ source: '甲', action: '把 酷狗 加回支持平台', evidence: '4/4 出货，中位 320ms' }))
       .toBe('甲 · 把 酷狗 加回支持平台｜4/4 出货，中位 320ms')
+  })
+})
+
+describe('adviceSelectionAfterToggleAll', () => {
+  const suggestions = [
+    { id: 'a', path: 'a.js', source: '甲', platforms: ['kg'], action: '放回酷狗', evidence: '4/4', kind: 'add-pt' },
+    { id: 'b', path: 'b.js', source: '乙', platforms: ['wy'], action: '摘掉网易', evidence: '0/4', kind: 'drop-pt' },
+  ] as SourceAdvice[]
+
+  it('没全选时一次选中全部', () => {
+    expect(adviceSelectionAfterToggleAll(['a'], suggestions)).toEqual(['a', 'b'])
+  })
+
+  it('已经全选时再点一次清空勾选', () => {
+    expect(adviceSelectionAfterToggleAll(['a', 'b'], suggestions)).toEqual([])
+  })
+
+  it('没有建议时保持空勾选', () => {
+    expect(adviceSelectionAfterToggleAll([], [])).toEqual([])
   })
 })
