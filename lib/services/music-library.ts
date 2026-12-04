@@ -8,7 +8,8 @@
  *   + 删除 cache 侧记录/文件（cache 只剩进行中的下载，配额失去意义故不再关心）
  * - 一首录音只留一份：dedupeKey（归一化歌名|主歌手）+ 时长容差 ±4s 判定同一录音；
  *   更高音质到达时替换低档文件；跨平台（wy/kg/tx…）同录音复用同一文件
- * - 播放本地优先：uid 精确命中 → dedupeKey+时长模糊命中（跨平台）→ cache/旧缓存 → 在线
+ * - 播放本地优先：uid 精确命中 → dedupeKey+时长模糊命中（跨平台）→ 请求行时长不可信时
+ *   按同曲跨平台共识背书库内正本 → cache/旧缓存 → 在线
  * - 多歌手：实体存主歌手目录，浏览页按完整 singer 串筛选（文件系统不做链接）
  *
  * 环境变量：
@@ -27,6 +28,7 @@ import { judgeUpstreamPayload, readHeadBytes, extFromContainer, mimeFromAudioExt
 import { getAudioServeConfig, buildFullResponse, buildPartialResponse, buildUnsatisfiable, parseRange, removeAudioCacheFiles, extFromContentType } from '@/lib/audio-serve'
 import { sanitizeFilename, extForQuality } from '@/lib/server/download-utils'
 import { QUALITY_ORDER, getAvailableQualities, qualityFromBytes } from '@/lib/quality-options'
+import { songIdentity } from '@/lib/song-identity'
 import type { QualityInfo } from '@/lib/types/music'
 import type { MusicInfo, QualityType } from '@/lib/types/music'
 import { parseIntervalToSeconds } from '@/lib/types/player'
@@ -203,7 +205,7 @@ export async function ingestFromCache(cacheKey: string, musicInfo: MusicInfo, qu
 
     // 去重：同 key 候选中时长容差 ±4s 视为同一录音
     const candidates = await prisma.librarySong.findMany({ where: { dedupeKey } })
-    const sameRecording = candidates.filter(row => Math.abs(row.durationSec - durationSec) <= 4)
+    const sameRecording = candidates.filter(row => Math.abs(row.durationSec - durationSec) <= DURATION_TOLERANCE_SEC)
 
     // 已有同录音的更高或同档音质 → 放弃入库（新文件留在 cache/ 当缓存）
     if (sameRecording.some(row => qualityRank(row.quality) <= qualityRank(booked))) {
@@ -332,9 +334,39 @@ async function moveFileWithRetry(src: string, dest: string, retries = 3): Promis
 // 查找与播放服务（本地优先）
 // ============================================================================
 
+/** 判定"同一录音"的时长容差（秒） */
+const DURATION_TOLERANCE_SEC = 4
+/** 共识背书的门槛：至少两个不同平台的声明与库内文件吻合 */
+const PEER_AGREE_MIN = 2
+/** 短于此的声明时长当噪音（铃声/试听片段不会拿来背书） */
+const PEER_MIN_DURATION_SEC = 30
+
+/**
+ * 同曲在其它平台的声明时长（按平台去重，不含请求方所在平台）。
+ * identity = 规范化(歌名|歌手集合)，入库时算好且不含时长/songmid，可放心当同曲键。
+ */
+async function peerDeclaredSeconds(musicInfo: MusicInfo): Promise<number[]> {
+  const identity = songIdentity(musicInfo)
+  // 歌名或歌手缺失时 identity 退化成 "|…"，这种键谁都能撞上，不做对照
+  if (!identity || identity.endsWith('|')) return []
+  const rows = await prisma.musicInfo.findMany({
+    where: { identity, source: { not: musicInfo.source }, durationSeconds: { not: null } },
+    select: { source: true, durationSeconds: true },
+    take: 20,
+  })
+  const bySource = new Map<string, number>()
+  for (const row of rows) {
+    const sec = row.durationSeconds
+    if (typeof sec !== 'number' || sec < PEER_MIN_DURATION_SEC) continue
+    if (!bySource.has(row.source)) bySource.set(row.source, sec)
+  }
+  return [...bySource.values()]
+}
+
 /**
  * 为一次播放请求查找库内文件。
- * 命中规则：uid 精确（任意音质，库内只留最高档）→ dedupeKey+时长模糊（跨平台同录音）。
+ * 命中规则：uid 精确（任意音质，库内只留最高档）→ dedupeKey+时长模糊（跨平台同录音）
+ * → 请求行时长不可信时，按跨平台共识背书库内正本。
  * 返回 null 表示未命中（调用方走 cache/在线）。
  */
 export async function findLibrarySong(musicInfo: MusicInfo): Promise<LibrarySong | null> {
@@ -345,6 +377,7 @@ export async function findLibrarySong(musicInfo: MusicInfo): Promise<LibrarySong
   const intervalSec = parseIntervalToSeconds(musicInfo.interval)
   const dedupeKey = buildDedupeKey(musicInfo.name, musicInfo.singer)
   const candidates = await prisma.librarySong.findMany({ where: { dedupeKey } })
+  const disputed: LibrarySong[] = []
   for (const row of candidates) {
     if (!(await fileExists(row.filePath))) continue
     // 重建索引生成的条目时长未知（0）→ 懒探测回填一次
@@ -355,7 +388,27 @@ export async function findLibrarySong(musicInfo: MusicInfo): Promise<LibrarySong
         row.durationSec = probed
       }
     }
-    if (intervalSec > 0 && Math.abs(row.durationSec - intervalSec) <= 4) return row
+    if (intervalSec > 0 && Math.abs(row.durationSec - intervalSec) <= DURATION_TOLERANCE_SEC) return row
+    if (row.durationSec > 0) disputed.push(row)
+  }
+  if (disputed.length === 0) return null
+
+  // 请求行自己的 interval 可能是上游脏值（酷我榜单成片给占位 353、新数据归一为空，
+  // 单值错报更常见：实测《美人鱼》kw 侧 354/357，其余四源与库内 FLAC 一致 254s）。
+  // 只信它会让 ±4s 永远对不上，把库里那份正本误判成"另一版录音"而白回源。
+  const peers = await peerDeclaredSeconds(musicInfo)
+  if (peers.length < PEER_AGREE_MIN) return null
+  for (const row of disputed) {
+    const agrees = peers.filter(
+      sec => Math.abs(row.durationSec - sec) <= DURATION_TOLERANCE_SEC
+    ).length
+    if (agrees >= PEER_AGREE_MIN) {
+      logger.info(
+        `[music-library] 请求时长不可信，按跨平台共识用库内正本: ${musicInfo.name} ` +
+        `声明=${intervalSec || '无'}s 库内=${row.durationSec}s 吻合平台数=${agrees}`
+      )
+      return row
+    }
   }
   return null
 }

@@ -34,6 +34,9 @@ vi.mock('@/lib/db', () => ({
       update: vi.fn(async () => ({})),
       aggregate: vi.fn(async () => ({ _sum: { fileSize: 0 } })),
     },
+    musicInfo: {
+      findMany: vi.fn(async () => []),
+    },
   },
   getStorageSongmidForMusicInfo: vi.fn((mi: { songmid: string }) => mi.songmid),
 }))
@@ -57,7 +60,7 @@ const libraryDir = path.join(tmpRoot, 'library')
 process.env.AUDIO_CACHE_DIR = cacheDir
 process.env.AUDIO_LIBRARY_DIR = libraryDir
 
-const { ingestFromCache } = await import('@/lib/services/music-library')
+const { ingestFromCache, findLibrarySong } = await import('@/lib/services/music-library')
 const { prisma } = await import('@/lib/db')
 
 const musicInfo = {
@@ -107,6 +110,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [])
+  vi.mocked(prisma.musicInfo.findMany).mockImplementation(async () => [])
   vi.mocked(prisma.librarySong.aggregate).mockImplementation(
     async () => ({ _sum: { fileSize: 0 } }) as never
   )
@@ -273,5 +277,143 @@ describe('ingestFromCache 记账档位以字节为准', () => {
     expect(vi.mocked(prisma.librarySong.create).mock.calls[0][0]).toHaveProperty(['data', 'quality'], 'flac')
     // 被替换的旧行与旧文件一起清掉，否则那 2MB 垃圾还占着配额
     expect(prisma.librarySong.delete).toHaveBeenCalledWith({ where: { id: 7 } })
+  })
+})
+
+describe('findLibrarySong 跨平台共识背书（请求行时长是脏值时不再白回源）', () => {
+  // 外层 beforeEach 只换实现不清计数，本块要断言"没查过"，所以自己清一次
+  beforeEach(() => {
+    vi.mocked(prisma.musicInfo.findMany).mockClear()
+    vi.mocked(prisma.librarySong.findMany).mockClear()
+    vi.mocked(prisma.librarySong.findFirst).mockClear()
+  })
+
+  // 生产病例 2026-11-30：kw 侧《美人鱼》报 354s，tx/wy/kg/mg 与库内 FLAC 一致 254s，
+  // 结果 ±4s 判据把库内正本否掉，联网后 153 个候选又全被判成"疑似试听片段"。
+  const row = (filePath: string, durationSec: number, uid = 'tx-002ASCKm3ROw7t') =>
+    ({ id: 1, uid, dedupeKey: '美人鱼|林俊杰', quality: 'flac', durationSec, filePath }) as never
+
+  async function stageLibraryFile(rel: string): Promise<string> {
+    const abs = path.join(libraryDir, rel)
+    await fsp.mkdir(path.dirname(abs), { recursive: true })
+    await fsp.writeFile(abs, Buffer.from('fLaC placeholder'))
+    return abs
+  }
+
+  it('请求时长脏、≥2 个平台的声明与库内文件吻合 → 服务库内正本', async () => {
+    const abs = await stageLibraryFile('林俊杰/第二天堂/美人鱼.flac')
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [row(abs, 254.0)])
+    vi.mocked(prisma.musicInfo.findMany).mockImplementation(async () => [
+      { source: 'tx', durationSeconds: 254 } as never,
+      { source: 'wy', durationSeconds: 254 } as never,
+      { source: 'kg', durationSeconds: 254 } as never,
+      { source: 'mg', durationSeconds: 254 } as never,
+    ])
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '93151', name: '美人鱼', singer: '林俊杰', interval: '354',
+    } as never)
+
+    expect(hit?.filePath).toBe(abs)
+  })
+
+  it('只有一个平台吻合 → 不背书（单点脏值不该换掉整条本地优先）', async () => {
+    const abs = await stageLibraryFile('林俊杰/第二天堂/美人鱼.flac')
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [row(abs, 254.0)])
+    vi.mocked(prisma.musicInfo.findMany).mockImplementation(async () => [
+      { source: 'tx', durationSeconds: 254 } as never,
+    ])
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '93151', name: '美人鱼', singer: '林俊杰', interval: '354',
+    } as never)
+
+    expect(hit).toBeNull()
+  })
+
+  it('平台之间自相吻合但与库内文件差 34s → 库内确是另一版录音，仍不服务', async () => {
+    const abs = await stageLibraryFile('林俊杰/第二天堂/美人鱼.flac')
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [row(abs, 254.0)])
+    vi.mocked(prisma.musicInfo.findMany).mockImplementation(async () => [
+      { source: 'tx', durationSeconds: 220 } as never,
+      { source: 'wy', durationSeconds: 220 } as never,
+    ])
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '93151', name: '美人鱼', singer: '林俊杰', interval: '354',
+    } as never)
+
+    expect(hit).toBeNull()
+  })
+
+  it('同一平台的多个副本只算一票', async () => {
+    const abs = await stageLibraryFile('林俊杰/第二天堂/美人鱼.flac')
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [row(abs, 254.0)])
+    vi.mocked(prisma.musicInfo.findMany).mockImplementation(async () => [
+      { source: 'kg', durationSeconds: 254 } as never,
+      { source: 'kg', durationSeconds: 254 } as never,
+      { source: 'kg', durationSeconds: 254 } as never,
+    ])
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '93151', name: '美人鱼', singer: '林俊杰', interval: '354',
+    } as never)
+
+    expect(hit).toBeNull()
+  })
+
+  it('请求时长本来就吻合时不触发对照查询（不给热路径加读）', async () => {
+    const abs = await stageLibraryFile('林俊杰/第二天堂/美人鱼.flac')
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [row(abs, 254.0)])
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '93151', name: '美人鱼', singer: '林俊杰', interval: '4:14',
+    } as never)
+
+    expect(hit?.filePath).toBe(abs)
+    expect(prisma.musicInfo.findMany).not.toHaveBeenCalled()
+  })
+
+  it('interval 为空（353 归一后的新形态）同样能靠共识命中', async () => {
+    const abs = await stageLibraryFile('林俊杰/第二天堂/美人鱼.flac')
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [row(abs, 254.0)])
+    vi.mocked(prisma.musicInfo.findMany).mockImplementation(async () => [
+      { source: 'tx', durationSeconds: 254 } as never,
+      { source: 'wy', durationSeconds: 254 } as never,
+    ])
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '93151', name: '美人鱼', singer: '林俊杰', interval: '',
+    } as never)
+
+    expect(hit?.filePath).toBe(abs)
+  })
+
+  it('歌名/歌手缺失 ⇒ identity 退化成 "|…" ⇒ 不做对照', async () => {
+    const abs = await stageLibraryFile('未知/未知.mp3')
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [
+      { id: 2, uid: 'kw-1', dedupeKey: '|未知歌手', quality: '128k', durationSec: 254, filePath: abs } as never
+    ])
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '1', name: '', singer: '', interval: '999',
+    } as never)
+
+    expect(hit).toBeNull()
+    expect(prisma.musicInfo.findMany).not.toHaveBeenCalled()
+  })
+
+  it('uid 精确命中优先，不看时长', async () => {
+    const abs = await stageLibraryFile('林俊杰/第二天堂/美人鱼.flac')
+    vi.mocked(prisma.librarySong.findFirst).mockImplementationOnce(
+      async () => ({ id: 9, uid: 'kw-93151', durationSec: 1, filePath: abs }) as never
+    )
+
+    const hit = await findLibrarySong({
+      source: 'kw', songmid: '93151', name: '美人鱼', singer: '林俊杰', interval: '354',
+    } as never)
+
+    expect(hit?.filePath).toBe(abs)
+    expect(prisma.librarySong.findMany).not.toHaveBeenCalled()
   })
 })
