@@ -547,10 +547,151 @@ export function intervalToSeconds(interval: unknown): number | null {
   return Number.isFinite(total) && total > 0 ? total : null
 }
 
+// ============================================================================
+// interval 可信度闸门（写侧）
+//
+// 上游给时长会撒常量：实测酷我热歌榜（kbangserver.kuwo.cn/ksong.s?id=16）一次 100 条里
+// 51 条 duration="358"，《如愿》《黄昏》这种 4 分半的歌全标 358；另有 29/21/16/58 这类
+// 散值。tx/kg/wy/mg 也零星出现 358（22/14/6/5 行），说明是若干后端共用同一坏字段，
+// 不是某家独有 —— 所以按"具体数值白名单"补不动，只能按可信度判。
+// 判据用同 identity 的其它平台声明做共识（identity 不含时长/songmid，可安全当同曲键）。
+// ============================================================================
+
+/** 短于此不可能是整曲（试听、铃声、解析错位都落在这以下） */
+const MIN_PLAUSIBLE_SEC = 60
+/** 参与共识的声明取值范围：区间外的值既不当证据，也不被当成候选 */
+const PEER_MIN_SEC = 60
+const PEER_MAX_SEC = 1800
+/** 与共识差这么多才算脏值；差得少视为版本差异（现场版/剪辑版/淡出长度不同） */
+const CONSENSUS_OVERRIDE_GAP_SEC = 60
+/** 彼此相差在该容差内的声明算同一个值 */
+const CONSENSUS_CLUSTER_SEC = 4
+/** 至少几个不同平台声明同一值才算共识（单点不足以推翻自己的值） */
+const CONSENSUS_MIN_SOURCES = 2
+/** 同一 identity 最多取多少行做共识样本 */
+const PEER_SAMPLE_LIMIT = 60
+
+type PeerDuration = { source: string; durationSeconds: number }
+
+/**
+ * 从其它平台的声明里取共识秒数：以每个观测值为簇心，数"有多少个不同平台落在 ±4s 内"，
+ * 取平台数最多的簇；不足 CONSENSUS_MIN_SOURCES 个平台则返回 null（无从对照）。
+ * 刻意不按平台预先压扁成一个值 —— 同一平台常存着多个版本（实测《曹操 (Live)》同一
+ * identity 下有 528/135/105 三伙），先 min() 或先取首条会让少数派冒充多数派。
+ */
+export function consensusSeconds(peers: PeerDuration[]): number | null {
+  const sane = peers.filter(peer =>
+    typeof peer.durationSeconds === 'number' && Number.isFinite(peer.durationSeconds) &&
+    peer.durationSeconds >= PEER_MIN_SEC && peer.durationSeconds <= PEER_MAX_SEC
+  )
+  let bestSources = 0
+  let bestSum = 0
+  let bestCount = 0
+  for (const center of new Set(sane.map(peer => peer.durationSeconds))) {
+    const cluster = sane.filter(peer => Math.abs(peer.durationSeconds - center) <= CONSENSUS_CLUSTER_SEC)
+    const sources = new Set(cluster.map(peer => peer.source)).size
+    if (sources > bestSources) {
+      bestSources = sources
+      bestSum = cluster.reduce((sum, peer) => sum + peer.durationSeconds, 0)
+      bestCount = cluster.length
+    }
+  }
+  if (bestSources < CONSENSUS_MIN_SOURCES || bestCount === 0) return null
+  return Math.round(bestSum / bestCount)
+}
+
+/**
+ * 一条 interval 该按多少秒入库；返回 null 表示"明显不合理且无从对照"，应当写空。
+ * 纯函数，便于把判据单独测清楚。
+ */
+export function credibleIntervalSec(
+  rawInterval: unknown,
+  peers: PeerDuration[],
+): number | null {
+  const parsed = intervalToSeconds(rawInterval)
+  const consensus = consensusSeconds(peers)
+  if (consensus === null) {
+    // 无从对照：只否掉明显不合理的值，别拿"我没证据"当"它错了"
+    return parsed !== null && parsed < MIN_PLAUSIBLE_SEC ? null : parsed
+  }
+  if (parsed === null || parsed < MIN_PLAUSIBLE_SEC) return consensus
+  if (Math.abs(parsed - consensus) > CONSENSUS_OVERRIDE_GAP_SEC) return consensus
+  return parsed
+}
+
+/** identity → 该平台组内各源的声明秒数 */
+type PeerIndex = Map<string, PeerDuration[]>
+
+function identityKey(mi: MusicInfo): string {
+  const identity = songIdentity(mi)
+  // 歌名或歌手缺失时 identity 退化成 "|…"，这种键谁都能撞上，不参与对照
+  return identity && !identity.endsWith('|') ? identity : ''
+}
+
+/** 一次性把本批所有 identity 的peer声明捞回来，避免逐首查（N+1） */
+async function loadPeerIndex(
+  client: MusicInfoWriteClient,
+  musicInfos: MusicInfo[],
+): Promise<PeerIndex> {
+  const identities = [...new Set(musicInfos.map(identityKey).filter(Boolean))]
+  const index: PeerIndex = new Map()
+  if (identities.length === 0) return index
+  const rows = await client.musicInfo.findMany({
+    where: {
+      identity: { in: identities },
+      durationSeconds: { gte: PEER_MIN_SEC, lte: PEER_MAX_SEC },
+    },
+    select: { identity: true, source: true, durationSeconds: true },
+    take: identities.length * PEER_SAMPLE_LIMIT,
+  }) ?? []
+  for (const row of rows) {
+    if (!row.identity || typeof row.durationSeconds !== 'number') continue
+    const list = index.get(row.identity) ?? []
+    list.push({ source: row.source, durationSeconds: row.durationSeconds })
+    index.set(row.identity, list)
+  }
+  return index
+}
+
+/** 把已定稿的秒数记回索引，让同一批里靠后的条目能用上靠前条目的声明 */
+function rememberDuration(index: PeerIndex, mi: MusicInfo): void {
+  const identity = identityKey(mi)
+  if (!identity) return
+  const sec = intervalToSeconds(mi.interval)
+  if (sec === null || sec < PEER_MIN_SEC || sec > PEER_MAX_SEC) return
+  const list = index.get(identity) ?? []
+  if (list.some(item => item.source === mi.source)) return
+  list.push({ source: mi.source, durationSeconds: sec })
+  index.set(identity, list)
+}
+
+/** 值没变时保留原写法（"3:00" 不会被改写成 "180"，免得 checksum 整批漂移白写一遍） */
+function applyCredibleInterval(mi: MusicInfo, index: PeerIndex): MusicInfo {
+  const identity = identityKey(mi)
+  if (!identity) return mi
+  const peers = (index.get(identity) ?? []).filter(peer => peer.source !== mi.source)
+  const corrected = credibleIntervalSec(mi.interval, peers)
+  const parsed = intervalToSeconds(mi.interval)
+  if (corrected === parsed) return mi
+  if (corrected === null) {
+    logger.debug('[db] interval 明显不合理且无跨平台共识，按未知入库', {
+      source: mi.source, songmid: mi.songmid, raw: mi.interval,
+    })
+    return { ...mi, interval: '' }
+  }
+  logger.debug('[db] interval 与跨平台共识不符，按共识入库', {
+    source: mi.source, songmid: mi.songmid, raw: mi.interval, consensus: corrected,
+  })
+  return { ...mi, interval: String(corrected) }
+}
+
 async function upsertMusicInfoWithClient(
   client: MusicInfoWriteClient,
-  mi: MusicInfo,
+  rawInput: MusicInfo,
+  peerIndex?: Map<string, PeerDuration[]>,
 ): Promise<UpsertMusicInfoAction> {
+  const index = peerIndex ?? await loadPeerIndex(client, [rawInput])
+  const mi = applyCredibleInterval(rawInput, index)
   const checksum = computeChecksum(mi)
   const dataJson = JSON.stringify(mi)
   // 存储键：kg 用 FileHash，其他源用原 songmid（详见 getStorageSongmid）
@@ -700,9 +841,16 @@ export async function upsertMusicInfo(mi: MusicInfo): Promise<UpsertMusicInfoAct
 export async function upsertMusicInfosInTransaction(musicInfos: MusicInfo[]): Promise<UpsertMusicInfoAction[]> {
   if (musicInfos.length === 0) return []
   return prisma.$transaction(async tx => {
+    // 一次取回本批全部 identity 的跨平台声明，逐条按可信度校正后再写（避免 N+1 查询）
+    const peerIndex = await loadPeerIndex(tx, musicInfos)
+    const normalized = musicInfos.map(musicInfo => {
+      const corrected = applyCredibleInterval(musicInfo, peerIndex)
+      rememberDuration(peerIndex, corrected)
+      return corrected
+    })
     const actions: UpsertMusicInfoAction[] = []
-    for (const musicInfo of musicInfos) {
-      actions.push(await upsertMusicInfoWithClient(tx, musicInfo))
+    for (const musicInfo of normalized) {
+      actions.push(await upsertMusicInfoWithClient(tx, musicInfo, peerIndex))
     }
     return actions
   }, { maxWait: 10_000, timeout: 30_000 })

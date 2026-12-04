@@ -1,21 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { findUnique, findMany, create, update } = vi.hoisted(() => ({
+const { findUnique, findMany, create, update, $transaction } = vi.hoisted(() => ({
   findUnique: vi.fn(),
   findMany: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
+  $transaction: vi.fn(),
 }))
 
 vi.mock('./generated/prisma', () => ({
   PrismaClient: class {
     musicInfo = { findUnique, findMany, create, update }
+    $transaction = $transaction
   },
   Prisma: {},
 }))
 vi.mock('./logger', () => ({ logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } }))
 
-const { upsertMusicInfo, getMusicInfo, getMusicInfoMapByIds, getMusicInfoRowIdsByUids, resolveMusicInfoById, mergeMusicInfoPreserving, computeChecksum, intervalToSeconds } = await import('./db')
+const { upsertMusicInfo, getMusicInfo, getMusicInfoMapByIds, getMusicInfoRowIdsByUids, resolveMusicInfoById, mergeMusicInfoPreserving, computeChecksum, intervalToSeconds, credibleIntervalSec, consensusSeconds, upsertMusicInfosInTransaction } = await import('./db')
 
 const musicInfo = {
   source: 'kw' as const,
@@ -336,5 +338,126 @@ describe('getMusicInfoRowIdsByUids：只要行主键的批量反查', () => {
     const ids = await getMusicInfoRowIdsByUids(['noseparator', '-开头', '结尾-', ''])
     expect(ids.size).toBe(0)
     expect(findMany).not.toHaveBeenCalled()
+  })
+})
+
+describe('interval 可信度闸门（上游撒常量时按跨平台共识入库）', () => {
+  type TxClient = {
+    musicInfo: {
+      findUnique: typeof findUnique
+      findMany: typeof findMany
+      create: typeof create
+      update: typeof update
+    }
+  }
+
+  const peersOf = (entries: Array<[string, number]>) =>
+    entries.map(([source, durationSeconds]) => ({ source, durationSeconds }))
+
+  beforeEach(() => {
+    findUnique.mockReset()
+    findMany.mockReset()
+    create.mockReset()
+    update.mockReset()
+    $transaction.mockReset()
+    findUnique.mockResolvedValue(null)
+    findMany.mockResolvedValue([])
+    create.mockResolvedValue({})
+    update.mockResolvedValue({})
+    $transaction.mockImplementation(async (fn: (client: TxClient) => Promise<unknown>) =>
+      fn({ musicInfo: { findUnique, findMany, create, update } }))
+  })
+
+  it('酷我热歌榜病例：358 对上四个平台的 254 → 用共识', () => {
+    expect(credibleIntervalSec('358', peersOf([['tx', 254], ['wy', 254], ['kg', 254], ['mg', 254]])))
+      .toBe(254)
+  })
+
+  it('极小值（3 秒）也能被共识救回来', () => {
+    expect(credibleIntervalSec('3', peersOf([['tx', 273], ['wy', 273]]))).toBe(273)
+  })
+
+  it('与共识只差 40s 视为版本差异，不动它', () => {
+    expect(credibleIntervalSec('300', peersOf([['tx', 260], ['wy', 260]]))).toBe(300)
+  })
+
+  it('同一平台的多个副本只算一票，凑不出共识', () => {
+    expect(credibleIntervalSec('358', peersOf([['tx', 254], ['tx', 254], ['tx', 254]]))).toBe(358)
+  })
+
+  it('各平台彼此不一致时不硬判：合理值原样保留', () => {
+    expect(credibleIntervalSec('358', peersOf([['tx', 200], ['wy', 260], ['kg', 320]]))).toBe(358)
+  })
+
+  it('明显不合理又无从对照 → 返回 null（写侧据此置空）', () => {
+    expect(credibleIntervalSec('25', [])).toBeNull()
+  })
+
+  it('空 interval 但有共识 → 用共识补上', () => {
+    expect(credibleIntervalSec('', peersOf([['tx', 254], ['wy', 254]]))).toBe(254)
+  })
+
+  it('±4s 内的散值算同一个共识值', () => {
+    expect(consensusSeconds(peersOf([['tx', 253], ['wy', 255]]))).toBe(254)
+  })
+
+  it('同源多版本不压扁：两票的簇赢过一票的簇（曹操 Live 那种三伙并存）', () => {
+    expect(consensusSeconds(peersOf([
+      ['kw', 135], ['kw', 135], ['tx', 528], ['wy', 528],
+    ]))).toBe(528)
+  })
+
+  it('少数派声明被改判成多数派共识', () => {
+    expect(credibleIntervalSec('135', peersOf([['wy', 528], ['kg', 528], ['mg', 528], ['tx', 242]])))
+      .toBe(528)
+  })
+
+  it('入库时值没变就不改写格式（"3:00" 不会被换成 "180"）', async () => {
+    findMany.mockResolvedValue([
+      { identity: '测试歌曲|测试歌手', source: 'tx', durationSeconds: 180 },
+      { identity: '测试歌曲|测试歌手', source: 'wy', durationSeconds: 180 },
+    ])
+    await upsertMusicInfo({ ...musicInfo, interval: '3:00' })
+    const created = create.mock.calls[0][0].data
+    expect(created.data).toContain('"interval":"3:00"')
+    expect(created.durationSeconds).toBe(180)
+  })
+
+  it('入库时脏值被换成共识，durationSeconds 同步', async () => {
+    findMany.mockResolvedValue([
+      { identity: '测试歌曲|测试歌手', source: 'tx', durationSeconds: 254 },
+      { identity: '测试歌曲|测试歌手', source: 'wy', durationSeconds: 254 },
+    ])
+    await upsertMusicInfo({ ...musicInfo, interval: '358' })
+    const created = create.mock.calls[0][0].data
+    expect(created.durationSeconds).toBe(254)
+    expect(created.data).toContain('"interval":"254"')
+  })
+
+  it('无从对照的极小值按未知入库（interval 空、durationSeconds 为 null）', async () => {
+    await upsertMusicInfo({ ...musicInfo, interval: '3' })
+    const created = create.mock.calls[0][0].data
+    expect(created.durationSeconds).toBeNull()
+    expect(created.data).toContain('"interval":""')
+  })
+
+  it('批量入库：同批前面的正常声明能救后面的脏值（不等下一轮查库）', async () => {
+    const same = { name: '测试歌曲', singer: '测试歌手' }
+    await upsertMusicInfosInTransaction([
+      { ...musicInfo, ...same, source: 'tx' as never, songmid: 'tx-1', interval: '4:14' },
+      { ...musicInfo, ...same, source: 'wy' as never, songmid: 'wy-1', interval: '4:14' },
+      { ...musicInfo, ...same, source: 'kw' as never, songmid: 'kw-1', interval: '358' },
+    ])
+    const kwCreate = create.mock.calls.find(args => args[0].data.songmid === 'kw-1')
+    expect(kwCreate?.[0].data.durationSeconds).toBe(254)
+  })
+
+  it('批量时 identity 一次取回，不逐首查库', async () => {
+    await upsertMusicInfosInTransaction([
+      { ...musicInfo, songmid: 'a' },
+      { ...musicInfo, songmid: 'b' },
+      { ...musicInfo, songmid: 'c' },
+    ])
+    expect(findMany).toHaveBeenCalledTimes(1)
   })
 })
