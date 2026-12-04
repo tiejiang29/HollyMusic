@@ -39,6 +39,7 @@ vi.mock('@/lib/db', () => ({
     },
   },
   getStorageSongmidForMusicInfo: vi.fn((mi: { songmid: string }) => mi.songmid),
+  backfillMeasuredDuration: vi.fn(async () => true),
 }))
 
 vi.mock('@/lib/logger', () => ({
@@ -61,7 +62,8 @@ process.env.AUDIO_CACHE_DIR = cacheDir
 process.env.AUDIO_LIBRARY_DIR = libraryDir
 
 const { ingestFromCache, findLibrarySong } = await import('@/lib/services/music-library')
-const { prisma } = await import('@/lib/db')
+const { prisma, backfillMeasuredDuration } = await import('@/lib/db')
+const { parseDurationFromFile } = await import('@/lib/server/audio-integrity')
 
 const musicInfo = {
   source: 'kw',
@@ -415,5 +417,44 @@ describe('findLibrarySong 跨平台共识背书（请求行时长是脏值时不
 
     expect(hit?.filePath).toBe(abs)
     expect(prisma.librarySong.findMany).not.toHaveBeenCalled()
+  })
+})
+
+describe('ingestFromCache 把文件头实测时长回填 MusicInfo', () => {
+  beforeEach(() => {
+    vi.mocked(backfillMeasuredDuration).mockClear()
+    vi.mocked(parseDurationFromFile).mockResolvedValue(null)
+  })
+
+  it('探得出时长 ⇒ 用探到的秒数回填（键用存储 songmid，kg 会是 hash）', async () => {
+    const content = Buffer.concat([Buffer.from('fLaC\x00\x00\x00"'), Buffer.alloc(1024 * 1024, 0x11)])
+    await stageCacheFile('ab/flac-bf.flac', content, 'audio/flac')
+    vi.mocked(parseDurationFromFile).mockResolvedValueOnce(254)
+
+    const result = await ingestFromCache('kw:sm-test:flac', musicInfo, 'flac')
+
+    expect(result.status).toBe('ingested')
+    expect(backfillMeasuredDuration).toHaveBeenCalledWith('kw', 'sm-test', 254)
+  })
+
+  it('探不出时长 ⇒ 不回填（不能拿上游那个可疑 interval 冒充实测值）', async () => {
+    const content = Buffer.concat([Buffer.from('fLaC\x00\x00\x00"'), Buffer.alloc(1024 * 1024, 0x11)])
+    await stageCacheFile('ab/flac-nb.flac', content, 'audio/flac')
+
+    const result = await ingestFromCache('kw:sm-test:flac', musicInfo, 'flac')
+
+    expect(result.status).toBe('ingested')
+    expect(backfillMeasuredDuration).not.toHaveBeenCalled()
+  })
+
+  it('回填失败不影响入库本身', async () => {
+    const content = Buffer.concat([Buffer.from('fLaC\x00\x00\x00"'), Buffer.alloc(1024 * 1024, 0x11)])
+    await stageCacheFile('ab/flac-err.flac', content, 'audio/flac')
+    vi.mocked(parseDurationFromFile).mockResolvedValueOnce(254)
+    vi.mocked(backfillMeasuredDuration).mockRejectedValueOnce(new Error('db busy'))
+
+    const result = await ingestFromCache('kw:sm-test:flac', musicInfo, 'flac')
+
+    expect(result.status).toBe('ingested')
   })
 })

@@ -28,6 +28,9 @@ export interface MusicInfo {
   albumId?: string
   albumName?: string
   interval: string
+  /** interval 的来源标记：'file' = 入库时用文件头实测回填，比上游声明可信。
+   *  没有该字段就是上游原值 —— 闸门在拿不到跨平台共识时会优先信实测值。 */
+  intervalSource?: 'file'
   img?: string | null
   types: QualityInfo[]
   _types: Record<QualityType, Partial<QualityInfo>>

@@ -603,20 +603,30 @@ export function consensusSeconds(peers: PeerDuration[]): number | null {
 /**
  * 一条 interval 该按多少秒入库；返回 null 表示"明显不合理且无从对照"，应当写空。
  * 纯函数，便于把判据单独测清楚。
+ *
+ * `measuredSec` 是库里已按文件头实测过的时长（`intervalSource === 'file'`）。
+ * 拿不到跨平台共识时它顶上来：零 peer 的歌（实测 1088 行）只有文件自己知道真实长度，
+ * 不认它就等于"每下载一次、下次搜索又被上游脏值冲掉"。
  */
 export function credibleIntervalSec(
   rawInterval: unknown,
   peers: PeerDuration[],
+  measuredSec: number | null = null,
 ): number | null {
   const parsed = intervalToSeconds(rawInterval)
   const consensus = consensusSeconds(peers)
-  if (consensus === null) {
-    // 无从对照：只否掉明显不合理的值，别拿"我没证据"当"它错了"
-    return parsed !== null && parsed < MIN_PLAUSIBLE_SEC ? null : parsed
+  if (consensus !== null) {
+    if (parsed === null || parsed < MIN_PLAUSIBLE_SEC) return consensus
+    if (Math.abs(parsed - consensus) > CONSENSUS_OVERRIDE_GAP_SEC) return consensus
+    return parsed
   }
-  if (parsed === null || parsed < MIN_PLAUSIBLE_SEC) return consensus
-  if (Math.abs(parsed - consensus) > CONSENSUS_OVERRIDE_GAP_SEC) return consensus
-  return parsed
+  if (measuredSec !== null && Number.isFinite(measuredSec)) {
+    if (parsed === null) return measuredSec
+    if (Math.abs(parsed - measuredSec) > CONSENSUS_OVERRIDE_GAP_SEC) return measuredSec
+    return parsed
+  }
+  // 无从对照：只否掉明显不合理的值，别拿"我没证据"当"它错了"
+  return parsed !== null && parsed < MIN_PLAUSIBLE_SEC ? null : parsed
 }
 
 /** identity → 该平台组内各源的声明秒数 */
@@ -666,11 +676,12 @@ function rememberDuration(index: PeerIndex, mi: MusicInfo): void {
 }
 
 /** 值没变时保留原写法（"3:00" 不会被改写成 "180"，免得 checksum 整批漂移白写一遍） */
-function applyCredibleInterval(mi: MusicInfo, index: PeerIndex): MusicInfo {
+function applyCredibleInterval(mi: MusicInfo, index: PeerIndex, stored?: MusicInfo | null): MusicInfo {
   const identity = identityKey(mi)
   if (!identity) return mi
   const peers = (index.get(identity) ?? []).filter(peer => peer.source !== mi.source)
-  const corrected = credibleIntervalSec(mi.interval, peers)
+  const measured = stored?.intervalSource === 'file' ? intervalToSeconds(stored.interval) : null
+  const corrected = credibleIntervalSec(mi.interval, peers, measured)
   const parsed = intervalToSeconds(mi.interval)
   if (corrected === parsed) return mi
   if (corrected === null) {
@@ -679,10 +690,62 @@ function applyCredibleInterval(mi: MusicInfo, index: PeerIndex): MusicInfo {
     })
     return { ...mi, interval: '' }
   }
-  logger.debug('[db] interval 与跨平台共识不符，按共识入库', {
-    source: mi.source, songmid: mi.songmid, raw: mi.interval, consensus: corrected,
+  logger.debug('[db] interval 与可信基准不符，按基准入库', {
+    source: mi.source, songmid: mi.songmid, raw: mi.interval, corrected,
+    basis: measured !== null && consensusSeconds(peers) === null ? 'file' : 'peer-consensus',
   })
   return { ...mi, interval: String(corrected) }
+}
+
+/**
+ * 入库时用文件头实测时长回填 MusicInfo（`ingestFromCache` 调用）。
+ *
+ * 为什么必须回写：`findLibrarySong` 的 ±4s 与整曲闸门都读 MusicInfo.interval。库里躺着
+ * 完整文件却因上游脏值/空值对不上，这类歌会永远每次联网（实测零 peer 的置空行有 1088 条）。
+ * 只在确有出入（>60s 或原本无效）时才写，避免每下载一次就抖一次 checksum。
+ */
+export async function backfillMeasuredDuration(
+  source: string,
+  songmid: string,
+  measuredSec: number,
+): Promise<boolean> {
+  const sec = Math.round(measuredSec)
+  if (!Number.isFinite(sec) || sec < MIN_PLAUSIBLE_SEC) return false
+  try {
+    const row = await prisma.musicInfo.findUnique({
+      where: { source_songmid: { source, songmid } },
+      select: { data: true },
+    })
+    const stored = parseStoredMusicInfo(row?.data)
+    if (!stored) return false
+    const current = intervalToSeconds(stored.interval)
+    if (current !== null && Math.abs(current - sec) <= CONSENSUS_OVERRIDE_GAP_SEC && stored.intervalSource === 'file') {
+      return false
+    }
+    if (current !== null && Math.abs(current - sec) <= CONSENSUS_OVERRIDE_GAP_SEC) {
+      // 数值本来就对，只补来源标记，让闸门以后优先信它
+      const tagged = { ...stored, intervalSource: 'file' as const }
+      await prisma.musicInfo.update({
+        where: { source_songmid: { source, songmid } },
+        data: { data: JSON.stringify(tagged) },
+      })
+      return true
+    }
+    const next = { ...stored, interval: String(sec), intervalSource: 'file' as const }
+    await prisma.musicInfo.update({
+      where: { source_songmid: { source, songmid } },
+      data: {
+        data: JSON.stringify(next),
+        durationSeconds: sec,
+        checksum: computeChecksum(next as MusicInfo),
+      },
+    })
+    logger.info(`[db] 文件头实测时长已回填: ${source}-${songmid} ${current ?? '无'}s -> ${sec}s`)
+    return true
+  } catch (e) {
+    logger.error('[db] backfillMeasuredDuration 失败:', e)
+    return false
+  }
 }
 
 async function upsertMusicInfoWithClient(
@@ -691,16 +754,13 @@ async function upsertMusicInfoWithClient(
   peerIndex?: Map<string, PeerDuration[]>,
 ): Promise<UpsertMusicInfoAction> {
   const index = peerIndex ?? await loadPeerIndex(client, [rawInput])
-  const mi = applyCredibleInterval(rawInput, index)
-  const checksum = computeChecksum(mi)
-  const dataJson = JSON.stringify(mi)
   // 存储键：kg 用 FileHash，其他源用原 songmid（详见 getStorageSongmid）
-  const storageSongmid = getStorageSongmid(mi)
+  const storageSongmid = getStorageSongmid(rawInput)
 
   let existing = await client.musicInfo.findUnique({
       where: {
         source_songmid: {
-          source: mi.source,
+          source: rawInput.source,
           songmid: storageSongmid,
         },
       },
@@ -710,6 +770,12 @@ async function upsertMusicInfoWithClient(
         data: true,
       },
     })
+
+  // 先取回库里那一行，可信度判定才能用上"已按文件头实测过"的标记（见 applyCredibleInterval）
+  let stored = parseStoredMusicInfo(existing?.data)
+  const mi = applyCredibleInterval(rawInput, index, stored)
+  const checksum = computeChecksum(mi)
+  const dataJson = JSON.stringify(mi)
 
   if (!existing) {
     const durationSeconds = intervalToSeconds(mi.interval)
@@ -768,6 +834,7 @@ async function upsertMusicInfoWithClient(
         },
       })
       if (!existing) throw error
+      stored = parseStoredMusicInfo(existing.data)
     }
   }
 
@@ -776,9 +843,14 @@ async function upsertMusicInfoWithClient(
   }
 
   // 新载荷可能只是比库里缺字段（不同入库路径的完整度不一样），整行覆盖会把更完整的那行改薄，
-  // 所以先只补不减地合并；合并结果与库里一致就当 noop，避免每次搜索都白写一遍。
-  const stored = parseStoredMusicInfo(existing.data)
-  const merged = stored ? mergeMusicInfoPreserving(stored, mi) : mi
+  // 所以先只补不减地合并；合并结果再过一次可信度判定（幂等），让"库里已实测"的证据也能生效；
+  // 与库里一致就当 noop，避免每次搜索都白写一遍。
+  stored = parseStoredMusicInfo(existing.data)
+  const merged = applyCredibleInterval(
+    stored ? mergeMusicInfoPreserving(stored, mi) : mi,
+    index,
+    stored,
+  )
   if (stored && computeChecksum(merged) === existing.checksum) {
     return { action: 'noop' }
   }

@@ -20,7 +20,7 @@
 import fs from 'fs'
 import fsp from 'fs/promises'
 import path from 'path'
-import { prisma, getStorageSongmidForMusicInfo } from '@/lib/db'
+import { prisma, getStorageSongmidForMusicInfo, backfillMeasuredDuration } from '@/lib/db'
 import type { LibrarySong } from '@/lib/generated/prisma'
 import { logger } from '@/lib/logger'
 import { isIncompleteTrial, judgePayloadLength, minDeclaredBytes, parseDurationFromFile } from '@/lib/server/audio-integrity'
@@ -282,6 +282,13 @@ export async function ingestFromCache(cacheKey: string, musicInfo: MusicInfo, qu
         durationSec,
       },
     })
+
+    // 文件头实测时长回填 MusicInfo：零 peer 的歌只有文件知道自己多长，
+    // 不回写则 ±4s 本地匹配与整曲闸门永远用不上这份正本（实测这类行有 1088 条）。
+    if (probedSec) {
+      await backfillMeasuredDuration(musicInfo.source, storageSongmidOf(musicInfo), probedSec)
+        .catch(e => logger.warn('[music-library] 实测时长回填失败:', e))
+    }
 
     // 清掉 cache 侧记录与残留（文件已移走；歌词边车随 removeAudioCacheFiles 一并清理）
     await prisma.audioCache.delete({ where: { cacheKey } }).catch(() => {})

@@ -17,7 +17,7 @@ vi.mock('./generated/prisma', () => ({
 }))
 vi.mock('./logger', () => ({ logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } }))
 
-const { upsertMusicInfo, getMusicInfo, getMusicInfoMapByIds, getMusicInfoRowIdsByUids, resolveMusicInfoById, mergeMusicInfoPreserving, computeChecksum, intervalToSeconds, credibleIntervalSec, consensusSeconds, upsertMusicInfosInTransaction } = await import('./db')
+const { upsertMusicInfo, getMusicInfo, getMusicInfoMapByIds, getMusicInfoRowIdsByUids, resolveMusicInfoById, mergeMusicInfoPreserving, computeChecksum, intervalToSeconds, credibleIntervalSec, consensusSeconds, upsertMusicInfosInTransaction, backfillMeasuredDuration } = await import('./db')
 
 const musicInfo = {
   source: 'kw' as const,
@@ -412,6 +412,20 @@ describe('interval 可信度闸门（上游撒常量时按跨平台共识入库�
       .toBe(528)
   })
 
+  it('零 peer 时信文件头实测值（1088 行无旁证的那批靠这条自愈）', () => {
+    expect(credibleIntervalSec('358', [], 254)).toBe(254)
+    expect(credibleIntervalSec('', [], 242)).toBe(242)
+  })
+
+  it('实测值与上游只差 46s 时不改（版本差异优先，免得每下载一次抖一次）', () => {
+    expect(credibleIntervalSec('300', [], 254)).toBe(300)
+  })
+
+  it('有跨平台共识时按共识，实测值只在无共识时顶上来', () => {
+    // peers 说 250（两平台吻合）⇒ 共识优先；实测的 320 不参与
+    expect(credibleIntervalSec('358', peersOf([['tx', 250], ['wy', 250]]), 320)).toBe(250)
+  })
+
   it('入库时值没变就不改写格式（"3:00" 不会被换成 "180"）', async () => {
     findMany.mockResolvedValue([
       { identity: '测试歌曲|测试歌手', source: 'tx', durationSeconds: 180 },
@@ -459,5 +473,66 @@ describe('interval 可信度闸门（上游撒常量时按跨平台共识入库�
       { ...musicInfo, songmid: 'c' },
     ])
     expect(findMany).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('backfillMeasuredDuration：入库时用文件头实测时长回填 MusicInfo', () => {
+  const storedRow = (interval: string, source?: string) => JSON.stringify({
+    name: '测试歌曲', singer: '测试歌手', source: 'kw', songmid: '123',
+    interval, types: [], _types: {}, typeUrl: {}, ...(source ? { intervalSource: source } : {}),
+  })
+
+  beforeEach(() => {
+    findUnique.mockReset()
+    update.mockReset()
+    findUnique.mockResolvedValue(null)
+    update.mockResolvedValue({})
+  })
+
+  it('库里是上游脏值 358、实测 254 ⇒ 写回 254 并打 file 标记', async () => {
+    findUnique.mockResolvedValue({ data: storedRow('358') })
+    const done = await backfillMeasuredDuration('kw', '123', 254)
+    expect(done).toBe(true)
+    const data = update.mock.calls[0][0].data
+    expect(data.durationSeconds).toBe(254)
+    expect(JSON.parse(data.data).interval).toBe('254')
+    expect(JSON.parse(data.data).intervalSource).toBe('file')
+  })
+
+  it('已标过 file 且差在 60s 内 ⇒ 不写', async () => {
+    findUnique.mockResolvedValue({ data: storedRow('250', 'file') })
+    expect(await backfillMeasuredDuration('kw', '123', 254)).toBe(false)
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('数值本来就对但没标记 ⇒ 只补标记，不动 durationSeconds/checksum', async () => {
+    findUnique.mockResolvedValue({ data: storedRow('254') })
+    expect(await backfillMeasuredDuration('kw', '123', 254)).toBe(true)
+    const data = update.mock.calls[0][0].data
+    expect(data).not.toHaveProperty('durationSeconds')
+    expect(JSON.parse(data.data).intervalSource).toBe('file')
+  })
+
+  it('库里还没有这一行 ⇒ 直接跳过', async () => {
+    expect(await backfillMeasuredDuration('kw', '123', 254)).toBe(false)
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('实测值短于 60s 不当真值（多为解析失败）', async () => {
+    findUnique.mockResolvedValue({ data: storedRow('358') })
+    expect(await backfillMeasuredDuration('kw', '123', 12)).toBe(false)
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('回填后的行再遇到上游脏载荷时，值被守住（实测优先于无共识的上游声明）', async () => {
+    findMany.mockResolvedValue([])
+    findUnique.mockResolvedValue({
+      checksum: 'stale',
+      data: storedRow('254', 'file'),
+    })
+    await upsertMusicInfo({ ...musicInfo, interval: '358' })
+    const body = JSON.parse(update.mock.calls[0][0].data.data)
+    expect(body.interval).toBe('254')
+    expect(update.mock.calls[0][0].data.durationSeconds).toBe(254)
   })
 })
