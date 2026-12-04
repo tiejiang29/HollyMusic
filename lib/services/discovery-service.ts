@@ -1,5 +1,6 @@
 import { searchCache } from '@/lib/cache-manager'
 import { getStorageSongmidForMusicInfo, upsertMusicInfosInTransaction } from '@/lib/db'
+import { parseIntervalToSeconds } from '@/lib/types/player'
 import { logger } from '@/lib/logger'
 import type { MusicInfo, QualityInfo, QualityType, Song } from '@/lib/types/music'
 import { createCipheriv, createHash, publicEncrypt, randomBytes, constants } from 'crypto'
@@ -269,10 +270,13 @@ export function toWyMusicInfo(raw: {
   }
 }
 
+/** 列表类接口给的"时长"短于这个值不可能是整曲，一律当未知 */
+const MIN_LISTABLE_SEC = 60
+
 export function toKwMusicInfo(raw: {
   id?: string | number; name?: string; artist?: string; album?: string; albumid?: string | number
   duration?: string | number; pic?: string; formats?: string
-}): MusicInfo | null {
+}, opts: { trustDuration?: boolean } = { trustDuration: true }): MusicInfo | null {
   if (!raw.id || !raw.name) return null
   const formats = raw.formats || ''
   const types: QualityInfo[] = []
@@ -286,8 +290,12 @@ export function toKwMusicInfo(raw: {
   add('320k', /MP3H|ZPGA501/.test(formats))
   add('flac', /ALFLAC|ZPGA714/.test(formats))
   if (types.length === 0) add('128k', true)
-  // 酷我榜单接口常用 353 作占位值，真实时长交给跨平台共识或文件头纠正。
-  const duration = String(raw.duration || 0)
+  // 酷我列表类接口的 duration 不可信：实测热歌榜（kbangserver id=16）100 条里 51 条是同一个
+  // "358"（历史上是 "353"），另有 3/25/29 这种不可能是整曲的散值。留着一个偏大的错值比留空更坏 ——
+  // 真实载荷会被整曲闸门判成试听片段直接 502，且**永远进不到入库**，也就拿不到文件头实测值
+  // （实测 3 首死锁）。留空则是安全降级：闸门不校验 ⇒ 能播 ⇒ 入库 ⇒ 回填真值。
+  const parsedSec = parseIntervalToSeconds(raw.duration)
+  const keepDuration = opts.trustDuration !== false && parsedSec >= MIN_LISTABLE_SEC
   return {
     name: raw.name,
     singer: raw.artist || '未知歌手',
@@ -295,7 +303,7 @@ export function toKwMusicInfo(raw: {
     songmid: String(raw.id),
     albumId: raw.albumid ? String(raw.albumid) : '',
     albumName: raw.album || '',
-    interval: duration === '353' ? '' : duration,
+    interval: keepDuration ? String(raw.duration).trim() : '',
     img: normalizeCover(raw.pic),
     types,
     _types: qualityMap,
@@ -564,7 +572,8 @@ async function getKwPlaylistDetail(id: string): Promise<DiscoveryCollectionDetai
     description: payload.info || '',
     cover: normalizeCover(payload.pic),
     author: payload.uname || '酷我音乐',
-    tracks: await enrichMusicInfos(payload.musiclist.map(toKwMusicInfo).filter((item): item is MusicInfo => item !== null)),
+    // 必须包一层：直接把函数交给 map 会把数组下标当成 opts 传进去
+    tracks: await enrichMusicInfos(payload.musiclist.map(item => toKwMusicInfo(item)).filter((item): item is MusicInfo => item !== null)),
   }
 }
 
@@ -582,7 +591,12 @@ async function getKwToplistDetail(id: string): Promise<DiscoveryCollectionDetail
     cover: normalizeCover(payload.pic),
     author: '酷我音乐',
     updateTime: payload.pub,
-    tracks: await enrichMusicInfos(payload.musiclist.map(toKwMusicInfo).filter((item): item is MusicInfo => item !== null)),
+    // 榜单接口的 duration 实测成片是同一个常量（100 条里 51 条 "358"），不参与入库
+    tracks: await enrichMusicInfos(
+      payload.musiclist
+        .map(item => toKwMusicInfo(item, { trustDuration: false }))
+        .filter((item): item is MusicInfo => item !== null),
+    ),
   }
 }
 

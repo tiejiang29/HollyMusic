@@ -18,15 +18,26 @@ const { getPlaylistTags, getRecommendedPlaylists, getRecommendedPlaylistDetail, 
 // wy 列表走原生 https（绕开 undici fetch），要统计它的调用次数必须拿这个导出的 mock
 const { httpsPostForm } = await import('./upstream-http')
 
-describe('toKwMusicInfo 时长占位值', () => {
-  it('榜单接口的 353 写成未知，不再污染 durationSeconds', () => {
-    const result = toKwMusicInfo({ id: 440613, name: '稻香', artist: '周杰伦', duration: '353', formats: 'MP3128|MP3H' })
-    expect(result?.interval).toBe('')
+describe('toKwMusicInfo 的 duration 处理', () => {
+  const raw = (duration: string) => ({ id: 440613, name: '稻香', artist: '周杰伦', duration, formats: 'MP3128|MP3H' })
+
+  it('榜单入口不信任 duration：实测成片常量的那条接口一律写未知', () => {
+    expect(toKwMusicInfo(raw('358'), { trustDuration: false })?.interval).toBe('')
+    expect(toKwMusicInfo(raw('353'), { trustDuration: false })?.interval).toBe('')
+    // 连看着正常的值也不留 —— 同一字段刚被证明会撒常量，没有可信子集
+    expect(toKwMusicInfo(raw('223'), { trustDuration: false })?.interval).toBe('')
   })
 
   it('歌单接口给出的正常时长原样保留', () => {
-    const result = toKwMusicInfo({ id: 440613, name: '稻香', artist: '周杰伦', duration: '223', formats: 'MP3128|MP3H' })
-    expect(result?.interval).toBe('223')
+    expect(toKwMusicInfo(raw('223'))?.interval).toBe('223')
+    expect(toKwMusicInfo(raw('04:14'))?.interval).toBe('04:14')
+  })
+
+  it('歌单接口也丢掉不可能是整曲的小值（实测有 3/25/29 这类）', () => {
+    expect(toKwMusicInfo(raw('3'))?.interval).toBe('')
+    expect(toKwMusicInfo(raw('25'))?.interval).toBe('')
+    expect(toKwMusicInfo(raw('0'))?.interval).toBe('')
+    expect(toKwMusicInfo(raw(''))?.interval).toBe('')
   })
 })
 
