@@ -177,9 +177,10 @@ export async function resolveMusicInfoById(id: string): Promise<MusicInfo | null
   // 不限来源：interval 无效（空或短到不可能是整曲）时才找共识，合理值一律原样返回
   // —— 不去动它，才不会把现场版/剪辑版这种真实差异改错。
   const storedSec = intervalToSeconds(musicInfo.interval)
-  // 353 是酷我榜单接口的历史占位常量，数值本身看着合理，只能按来源点名拦：
-  // 写侧 fe2882b 只挡住新增，库存量行还挂着它。（354/357/358 那批同族的值不在此列，
-  // 它们由写侧闸门 + 存量清洗 + findLibrarySong 的跨平台共识负责，读侧无法凭数值区分。）
+  // 353 是酷我榜单接口历史上发过的占位值，数值本身看着合理（5:53），只能按来源点名拦。
+  // 但 2026-12-04 线上普查：interval=353 的 45 行全在 tx(22)/kg(10)/mg(7)/wy(6)，**kw 名下 0 行**，
+  // 且这些行的 peer 也落在 349~358（《下沙》tx353/kg356/kw354，真长就是 5:53）—— 所以绝不能把
+  // 这条推广到别的源，否则会把真实 353s 改错。留着的理由是榜单脚本若退回旧版会再灌进来。
   const isKwLegacyPlaceholder = musicInfo.source === 'kw' && storedSec === 353
   if (!isKwLegacyPlaceholder && storedSec !== null && storedSec >= MIN_PLAUSIBLE_SEC) return musicInfo
 
