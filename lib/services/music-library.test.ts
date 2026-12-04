@@ -181,7 +181,7 @@ describe('ingestFromCache 容器嗅探入库门槛', () => {
   })
 
   it('合法容器（ID3 头）→ 正常入库登记', async () => {
-    const content = Buffer.concat([Buffer.from('ID3\x03\x00'), Buffer.alloc(128 * 1024, 0x42)])
+    const content = Buffer.concat([Buffer.from('ID3\x03\x00'), Buffer.alloc(3_600_000, 0x42)])
     await stageCacheFile('ab/cdef89ab.mp3', content, 'audio/mpeg')
 
     const result = await ingestFromCache('kw:sm-test:320k', musicInfo, '320k')
@@ -212,7 +212,7 @@ describe('ingestFromCache 容器嗅探入库门槛', () => {
     // 行都被定成 .mp3，入库若照抄记录就得到一个名叫 .mp3 的 FLAC 正本（115/228 例）
     const content = Buffer.concat([
       Buffer.from('fLaC\x00\x00\x00"'),
-      Buffer.alloc(128 * 1024, 0x11),
+      Buffer.alloc(3_600_000, 0x11),
     ])
     await stageCacheFile('cd/flac0001.mp3', content, 'audio/mpeg')
 
@@ -225,6 +225,38 @@ describe('ingestFromCache 容器嗅探入库门槛', () => {
     expect(arg.data.filePath).toMatch(/\.flac$/)
     // 记账不高于请求档：字节是真 flac，但这次请求的是 320k，就按 320k 记
     expect(arg.data.quality).toBe('320k')
+  })
+})
+
+/**
+ * 2026-12-04 线上清洗时查到的写侧病根：酷我榜单把广告段登记成正本
+ * （76,766 字节、interval 谎报 350s = 1.75kbps），一次污染曲库行，后续每次播放都被
+ * "试听片段" 闸门拒绝（11-30 那天 153 次）。容器嗅探认得出 ID3 头，所以拦不住；
+ * 这一档用「字节撑不撑得起声明时长」补上。
+ */
+describe('ingestFromCache 字节/时长一致性闸门', () => {
+  const adMusicInfo = { ...musicInfo, songmid: 'sm-ad', interval: '05:50' } as never
+
+  it('探不出时长且 76KB 撑不起 350s → 拒绝入库（不写登记行）', async () => {
+    const content = Buffer.concat([Buffer.from('ID3\x03\x00'), Buffer.alloc(76_766 - 4, 0x42)])
+    await stageCacheFile('ab/ad000001.mp3', content, 'audio/mpeg')
+
+    const result = await ingestFromCache('kw:sm-ad:320k', adMusicInfo, '320k')
+
+    expect(result.status).toBe('skip-error')
+    expect(result.message).toContain('字节与声明时长不符')
+    expect(prisma.librarySong.create).not.toHaveBeenCalled()
+  })
+
+  it('正对照：同样探不出时长但字节量级正常 → 照常入库（闸门不是无差别拒绝）', async () => {
+    // 350s @ 320kbps ≈ 14MB，落在合理区间；测试目录只写 14MB 合成字节
+    const content = Buffer.concat([Buffer.from('ID3\x03\x00'), Buffer.alloc(14_000_000, 0x42)])
+    await stageCacheFile('ab/ad000002.mp3', content, 'audio/mpeg')
+
+    const result = await ingestFromCache('kw:sm-ad:320k', adMusicInfo, '320k')
+
+    expect(result.status).toBe('ingested')
+    expect(prisma.librarySong.create).toHaveBeenCalledTimes(1)
   })
 })
 

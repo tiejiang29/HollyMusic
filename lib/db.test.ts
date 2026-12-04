@@ -133,6 +133,18 @@ describe('resolveMusicInfoById：酷我 353 占位时长', () => {
     await expect(resolveMusicInfoById('kw-123')).resolves.toMatchObject({ interval: '' })
   })
 
+  it('非酷我源的明显无效时长同样走共识（不再只认酷我）', async () => {
+    findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...richRow, interval: '3' }) })
+    findMany.mockResolvedValueOnce([{ durationSeconds: 242 }, { durationSeconds: 242 }])
+
+    const result = await resolveMusicInfoById('tx-002NmjQb')
+
+    expect(result?.interval).toBe('242')
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ source: { not: 'tx' } }),
+    }))
+  })
+
   it('非酷我或正常酷我时长不触发额外查询', async () => {
     findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...richRow, interval: '353' }) })
     expect((await resolveMusicInfoById('tx-002NmjQb'))?.interval).toBe('353')
@@ -141,6 +153,15 @@ describe('resolveMusicInfoById：酷我 353 占位时长', () => {
     findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...musicInfo, interval: '223' }) })
     expect((await resolveMusicInfoById('kw-123'))?.interval).toBe('223')
     expect(findMany).not.toHaveBeenCalled()
+  })
+
+  it('共识样本里剔掉同为 353 的脏邻居，不让占位值把自己投出来', async () => {
+    findUnique.mockResolvedValueOnce({ data: JSON.stringify({ ...musicInfo, interval: '' }) })
+    findMany.mockResolvedValueOnce([{ durationSeconds: 353 }, { durationSeconds: 353 }, { durationSeconds: 208 }])
+
+    const result = await resolveMusicInfoById('kw-123')
+
+    expect(result?.interval).toBe('208')
   })
 })
 

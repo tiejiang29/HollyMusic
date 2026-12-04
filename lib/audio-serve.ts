@@ -29,7 +29,7 @@ import { logger } from '@/lib/logger'
 import { checkTrialAudio, estimateDurationFromHead, judgePayloadLength } from '@/lib/server/audio-integrity'
 import { qualityFromBytes, meetsRequestedQuality } from '@/lib/quality-options'
 import type { QualityType } from '@/lib/types/music'
-import { judgeUpstreamPayload, readHeadBytes, mimeFromContainer, extFromAudioMime } from '@/lib/server/audio-sniff'
+import { judgeUpstreamPayload, readHeadBytes, mimeFromContainer, mimeFromAudioExt, extFromAudioMime } from '@/lib/server/audio-sniff'
 import { sourceHealth, isLikelyLocalNetworkFault, type ByteOutcome } from '@/lib/server/source-health'
 import { createHeadAccumulator, matchKnownPlaceholder, observeCompleted } from '@/lib/server/audio-fingerprint'
 import {
@@ -551,7 +551,10 @@ class AudioServe {
       void this.touchAccess(cacheKey)
 
       const size = record.size
-      const contentType = record.contentType || 'audio/mpeg'
+      // 交付用的 Content-Type 以**磁盘上的容器**为准：AudioCache.contentType 可能是历史脏值
+      // （线上实测 `kw:41374994:flac` 记的是 audio/mpeg，而首块魔数是 fLaC），缓存命中路径
+      // 不重新嗅探就直接发头，不嗅探的播放器/车机会照抄这个值。
+      const contentType = mimeFromAudioExt(path.extname(filePath)) ?? record.contentType ?? 'audio/mpeg'
       const range = parseRange(rangeHeader, size)
       // 本地文件交付（整文件或分片）都要告诉外层：外层要能在**同一套字节空间**里
       // 响应续传的 Range，否则"打过标签的前半 + 没打的后半"会拼成坏文件。

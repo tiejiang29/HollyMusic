@@ -172,16 +172,23 @@ export async function resolveMusicInfoById(id: string): Promise<MusicInfo | null
   const parsed = splitSongId(id)
   if (!parsed) return null
   const musicInfo = await getMusicInfo(parsed[0], parsed[1])
-  if (!musicInfo || musicInfo.source !== 'kw') return musicInfo
-  // 酷我榜单接口对大量歌曲返回占位值 353；新数据已归一为空，两者都按不可信处理。
-  if (intervalToSeconds(musicInfo.interval) !== 353 && musicInfo.interval !== '') return musicInfo
+  if (!musicInfo) return musicInfo
+  // 原来这里只认"酷我 + 353/空"，换个源或换个占位值就整条失效。改成按可信度触发、
+  // 不限来源：interval 无效（空或短到不可能是整曲）时才找共识，合理值一律原样返回
+  // —— 不去动它，才不会把现场版/剪辑版这种真实差异改错。
+  const storedSec = intervalToSeconds(musicInfo.interval)
+  // 353 是酷我榜单接口的历史占位常量，数值本身看着合理，只能按来源点名拦：
+  // 写侧 fe2882b 只挡住新增，库存量行还挂着它。（354/357/358 那批同族的值不在此列，
+  // 它们由写侧闸门 + 存量清洗 + findLibrarySong 的跨平台共识负责，读侧无法凭数值区分。）
+  const isKwLegacyPlaceholder = musicInfo.source === 'kw' && storedSec === 353
+  if (!isKwLegacyPlaceholder && storedSec !== null && storedSec >= MIN_PLAUSIBLE_SEC) return musicInfo
 
   const identity = songIdentity(musicInfo)
-  if (identity === '|') return { ...musicInfo, interval: '' }
+  if (!identity || identity.endsWith('|')) return { ...musicInfo, interval: '' }
   const rows = await prisma.musicInfo.findMany({
     where: {
       identity,
-      source: { not: 'kw' },
+      source: { not: musicInfo.source },
       durationSeconds: { not: null },
     },
     select: { durationSeconds: true },
@@ -197,7 +204,7 @@ export async function resolveMusicInfoById(id: string): Promise<MusicInfo | null
   const median = durations.length % 2 === 0
     ? Math.round((durations[middle - 1] + durations[middle]) / 2)
     : durations[middle]
-  logger.debug('[db] 酷我 353 占位时长已用跨平台共识替换', { id, median })
+  logger.debug('[db] 不可信时长已用跨平台共识替换', { id, median })
   return { ...musicInfo, interval: String(median) }
 }
 

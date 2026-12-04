@@ -1151,6 +1151,40 @@ describe('AudioServe.serve() 命中磁盘缓存（回归保护）', () => {
     expect(prisma.audioCache.delete).not.toHaveBeenCalled()
     expect(Buffer.from(await resp.arrayBuffer()).equals(data)).toBe(true)
   })
+
+  /**
+   * 2026-12-04 线上只读普查：AudioCache 63 行里有 1 行 filePath 是 .flac、contentType
+   * 却写着 audio/mpeg（kw:41374994:flac）。缓存命中路径不重新嗅探字节，旧行为是照抄那列
+   * ⇒ 车机/音箱拿到声明为 MPEG 的 FLAC 流。改按磁盘上的扩展名发头；普查同时确认反向
+   * 不存在（没有任何 audio/flac 声明挂在 .mp3 文件名上），所以不会把本来对的值改错。
+   */
+  it('文件是 .flac 但账本谎报 audio/mpeg → 交付头按容器走 audio/flac', async () => {
+    const data = Buffer.concat([
+      Buffer.from('fLaC\x00\x00\x00"', 'latin1'),
+      Buffer.alloc(4096, 0x11),
+    ])
+    const relative = 'ab/cdef0ffd.flac'
+    const filePath = path.join(cacheDir, relative)
+    await fsp.mkdir(path.dirname(filePath), { recursive: true })
+    await fsp.writeFile(filePath, data)
+    vi.mocked(prisma.audioCache.findUnique).mockImplementation(async () => ({
+      cacheKey: 'kw:liar1:flac', filePath: relative, size: data.length,
+      contentType: 'audio/mpeg',
+    }) as never)
+
+    const resp = await audioServe.serve({
+      cacheKey: 'kw:liar1:flac',
+      upstreamUrlResolver: resolver(),
+      rangeHeader: null,
+      isHead: false,
+      intervalSec: 0,
+    })
+
+    expect(resp.status).toBe(200)
+    expect(resp.headers.get('content-type')).toContain('audio/flac')
+    expect(prisma.audioCache.delete).not.toHaveBeenCalled()
+    expect(Buffer.from(await resp.arrayBuffer()).equals(data)).toBe(true)
+  })
 })
 
 /** 给"命中磁盘缓存"那一组用的响应构造器（与上面几组的同名函数各自独立） */

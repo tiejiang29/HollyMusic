@@ -66,6 +66,11 @@ let libraryFull = false
 // 去重键 / 目录命名
 // ============================================================================
 
+/** 判定"同一录音"的时长容差（秒） */
+const DURATION_TOLERANCE_SEC = 4
+/** 字节/声明时长算出的码率低于这个值就不可能是正常音乐（广告、占位、残包） */
+const MIN_PLAUSIBLE_KBPS = 32
+
 /** 归一化：去 HTML 实体残留、合并空白（用于跨平台同名判定） */
 function normalizeText(s: string | undefined): string {
   return (s || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim()
@@ -184,6 +189,22 @@ export async function ingestFromCache(cacheKey: string, musicInfo: MusicInfo, qu
     }
     // 探测失败时才回退 interval，且拒绝明显脏的小值（<30s 多为元数据错误）
     const durationSec = probedSec ?? (intervalSec >= 30 ? intervalSec : 0)
+
+    // 探不出时长又拿字节一算就露馅的载荷不入库：线上实测有 6 行 76,766B / "350s" 的
+    // ADTS 广告（1.8kbps）被当成正曲永久登记 —— 因为这里的回退把上游 interval 当实测写进了
+    // LibrarySong.durationSec，之后 ±4s 匹配、码率判断都会信它。判据与存量清洗保持一致（32kbps），
+    // 免得"入库一套标准、清库另一套标准"。正常文件最便宜的 128k 也有 16KB/s。
+    if (probedSec === null && durationSec >= 30) {
+      const impliedKbps = (srcStat.size * 8) / durationSec / 1000
+      if (impliedKbps < MIN_PLAUSIBLE_KBPS) {
+        logger.warn(
+          `[music-library] 探不出时长且字节撑不起 interval=${durationSec}s` +
+          `（实测仅 ${impliedKbps.toFixed(1)}kbps < ${MIN_PLAUSIBLE_KBPS}kbps 下限），` +
+          `疑似广告/占位载荷，跳过入库: ${musicInfo.name}`
+        )
+        return { status: 'skip-error', message: `字节与声明时长不符（${impliedKbps.toFixed(1)}kbps）` }
+      }
+    }
 
     // 记账档位以字节为准，但**只在请求了无损时下判据**，且**永不低于请求档以上**：
     // 拿到 flac 字节却只请求了 320k 就记 320k（不虚报），拿到有损字节却请求了 flac
@@ -341,8 +362,6 @@ async function moveFileWithRetry(src: string, dest: string, retries = 3): Promis
 // 查找与播放服务（本地优先）
 // ============================================================================
 
-/** 判定"同一录音"的时长容差（秒） */
-const DURATION_TOLERANCE_SEC = 4
 /** 共识背书的门槛：至少两个不同平台的声明与库内文件吻合 */
 const PEER_AGREE_MIN = 2
 /** 短于此的声明时长当噪音（铃声/试听片段不会拿来背书） */
