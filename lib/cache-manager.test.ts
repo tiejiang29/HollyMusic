@@ -8,7 +8,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { CacheManager, imageCache, searchCache } from './cache-manager'
+import { CacheManager, imageCache, searchCache, sourceLyricCache, sourcePicCache } from './cache-manager'
 
 beforeEach(() => {
   // 构造函数里挂着 5 分钟的清理定时器，用假定时器免得拖住测试进程
@@ -98,6 +98,17 @@ describe('默认行为与过期', () => {
     expect(st.misses).toBe(1)
   })
 
+  it('定时清理不再被读取的过期项，并回收字节预算', () => {
+    const c = new CacheManager<string>({ sizeOf: s => s.length })
+    c.set('expired', 'old', 60_000)
+    c.set('fresh', 'newer', 360_000)
+
+    vi.advanceTimersByTime(5 * 60_000)
+
+    expect(c.getStats()).toMatchObject({ size: 1, bytes: 5 })
+    expect(c.get('fresh')).toBe('newer')
+  })
+
   it('clear 把条目与计数一起归零', () => {
     const c = new CacheManager<string>({ sizeOf: s => s.length })
     c.set('a', 'xx', 60_000)
@@ -109,6 +120,30 @@ describe('默认行为与过期', () => {
 })
 
 describe('生产实例的口径（有人改常量要在这里留下动静）', () => {
+  it('音源歌词限制条数，音源封面独立限制条数与字节', () => {
+    expect(sourceLyricCache.getStats().maxEntries).toBe(2000)
+    expect(sourcePicCache.getStats()).toMatchObject({ maxEntries: 500, maxBytes: 24 * 1024 * 1024 })
+    expect(sourcePicCache).not.toBe(imageCache)
+  })
+
+  it('音源封面按 Buffer 底层内存和字符串大小计费，超预算不缓存', () => {
+    const backing = Buffer.alloc(4096)
+    const view = backing.subarray(0, 32)
+    const url = 'https://example.test/封面'
+    try {
+      sourcePicCache.set('buffer', view, 60_000)
+      sourcePicCache.set('url', url, 60_000)
+      expect(sourcePicCache.getStats().bytes).toBe(backing.buffer.byteLength + Buffer.byteLength(url))
+      expect(sourcePicCache.get('buffer')).toBe(view)
+
+      sourcePicCache.set('oversized', Buffer.alloc(24 * 1024 * 1024 + 1), 60_000)
+      expect(sourcePicCache.get('oversized')).toBeNull()
+      expect(sourcePicCache.getStats().size).toBe(2)
+    } finally {
+      sourcePicCache.clear()
+    }
+  })
+
   it('imageCache 是 500 条 / 24MB 的独立实例，不复用 searchCache', () => {
     const st = imageCache.getStats()
     expect(st.maxEntries).toBe(500)

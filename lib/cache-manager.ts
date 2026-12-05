@@ -172,6 +172,12 @@ export const searchCache = new CacheManager()
 export const urlCache = new CacheManager()
 /** 歌词取词结果：一次播放会有底栏/全屏页/播放记录多个入口同要一首，没有它就重复打上游 */
 export const lyricCache = new CacheManager()
+export const sourceLyricCache = new CacheManager<{ lyric: string; tlyric: string | null }>()
+export const sourcePicCache = new CacheManager<Buffer | string>({
+  maxEntries: 500,
+  maxBytes: 24 * 1024 * 1024,
+  sizeOf: value => typeof value === 'string' ? Buffer.byteLength(value) : value.buffer.byteLength,
+})
 /**
  * 封面/图片字节缓存。
  * 单张中位 64KB、均值约 121KB（2026-10-02 实测 228 张），所以这里按"条数 + 总字节"双上限：

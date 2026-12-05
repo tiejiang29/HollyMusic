@@ -10,6 +10,7 @@ import crypto from 'crypto'
 import type { MusicInfo, QualityType, HealthStatus, SourceInfo, SourceType } from './types/music'
 import { ConfigValidator } from './config-validator'
 import { logger } from './logger'
+import { sourceLyricCache, sourcePicCache } from './cache-manager'
 import { decodeLyricEntities } from './server/lyric-decode'
 import { normalizeStructuredLyricText } from './server/lyric-normalize'
 import { findBestAlternative, findAlternativesForPlatforms } from './services/source-toggle'
@@ -257,9 +258,7 @@ export class MusicSourceManager {
   private configPath: string = ''
   private configHash: string | null = null
   // 简单内存缓存，降低重复请求频率
-  private lyricCache: Map<string, { value: { lyric: string; tlyric: string | null }; expires: number }> = new Map()
-  private picCache: Map<string, { value: Buffer | string; expires: number }> = new Map()
-  private defaultCacheTtl = 60 * 60 * 1000 // 1 hour
+  private readonly defaultCacheTtl = 60 * 60 * 1000
   /** 取址瀑布预算（见 UrlBudgets 的三级关系） */
   private budgets: UrlBudgets = readUrlBudgets()
   private acquireSourceSlot: () => Promise<SourceSlot> = () => getSourceRunner().acquireSlot()
@@ -1066,9 +1065,8 @@ export class MusicSourceManager {
       if (!this.initialized) await this.initialize()
 
       const key = `lyric:${musicInfo.songmid || musicInfo.name}`
-      const now = Date.now()
-      const cached = this.lyricCache.get(key)
-      if (cached && cached.expires > now) return cached.value
+      const cached = sourceLyricCache.get(key)
+      if (cached) return cached
 
       const available = this.instances.filter(i => i.initialized)
       if (available.length === 0) return null
@@ -1094,7 +1092,7 @@ export class MusicSourceManager {
 
             const extracted = extractLyric(result)
             if (extracted) {
-              this.lyricCache.set(key, { value: extracted, expires: Date.now() + this.defaultCacheTtl })
+              sourceLyricCache.set(key, extracted, this.defaultCacheTtl)
               logger.info(`getLyric: 从 ${instance.config.name}.${fnName} 获取到歌词，len=${extracted.lyric.length}`)
               return extracted
             }
@@ -1122,9 +1120,8 @@ export class MusicSourceManager {
       if (!this.initialized) await this.initialize()
 
       const key = `pic:${musicInfo.songmid || musicInfo.name}`
-      const now = Date.now()
-      const cached = this.picCache.get(key)
-      if (cached && cached.expires > now) return cached.value
+      const cached = sourcePicCache.get(key)
+      if (cached) return cached
 
       const available = this.instances.filter(i => i.initialized)
       if (available.length === 0) return null
@@ -1156,7 +1153,7 @@ export class MusicSourceManager {
 
             // Buffer-like
             if (Buffer.isBuffer(result)) {
-              this.picCache.set(key, { value: result, expires: Date.now() + this.defaultCacheTtl })
+              sourcePicCache.set(key, result, this.defaultCacheTtl)
               logger.info(`getPic: 从 ${instance.config.name}.${fnName} 获取到 Buffer，size=${result.length}`)
               return result
             }
@@ -1169,7 +1166,7 @@ export class MusicSourceManager {
                 if (comma > 0) {
                   const b64 = s.slice(comma + 1)
                   const buf = Buffer.from(b64, 'base64')
-                  this.picCache.set(key, { value: buf, expires: Date.now() + this.defaultCacheTtl })
+                  sourcePicCache.set(key, buf, this.defaultCacheTtl)
                   return buf
                 }
               }
@@ -1181,13 +1178,13 @@ export class MusicSourceManager {
                   logger.debug(`getPic: ${instance.config.name}.${fnName} 返回不可信地址，跳过`)
                   continue
                 }
-                this.picCache.set(key, { value: s, expires: Date.now() + this.defaultCacheTtl })
+                sourcePicCache.set(key, s, this.defaultCacheTtl)
                 logger.info(`getPic: 从 ${instance.config.name}.${fnName} 获取到图片 URL`)
                 return s
               }
 
               // 其他字符串，可能是相对路径或自定义标识，直接返回
-              this.picCache.set(key, { value: s, expires: Date.now() + this.defaultCacheTtl })
+              sourcePicCache.set(key, s, this.defaultCacheTtl)
               return s
             }
           } catch (err) {
