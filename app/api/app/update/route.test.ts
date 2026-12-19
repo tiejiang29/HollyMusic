@@ -8,9 +8,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
 
+interface FakeRelease {
+  id: number
+  packageName: string
+  versionCode: number
+  versionName: string
+  changelog?: string
+  force?: boolean
+}
+
 const { getLatestRelease, toReleaseView } = vi.hoisted(() => ({
   getLatestRelease: vi.fn(),
-  toReleaseView: vi.fn((r: any) => ({
+  toReleaseView: vi.fn((r: FakeRelease) => ({
     id: r.id,
     packageName: r.packageName,
     versionCode: r.versionCode,

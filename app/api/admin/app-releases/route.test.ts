@@ -61,9 +61,9 @@ function getReq(qs = '') {
   return new NextRequest(new URL(`http://localhost:3000/api/admin/app-releases${qs}`))
 }
 
-function postReq(fields: Record<string, string | File>) {
+function postReq(fields: Record<string, string | Blob>) {
   const form = new FormData()
-  for (const [k, v] of Object.entries(fields)) form.append(k, v as any)
+  for (const [k, v] of Object.entries(fields)) form.append(k, v)
   return new NextRequest(new URL('http://localhost:3000/api/admin/app-releases'), { method: 'POST', body: form })
 }
 

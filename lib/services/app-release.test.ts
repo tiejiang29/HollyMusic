@@ -50,6 +50,13 @@ vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: 
 
 const svc = await import('./app-release')
 
+interface FindUniqueArgs {
+  where: {
+    packageName_versionCode?: { packageName: string; versionCode: number }
+    id?: number
+  }
+}
+
 /** 最小合法 APK：zip 本地文件头魔数 PK\x03\x04 + 若干字节 */
 function fakeApk(extra = 'hello') {
   return Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(extra)])
@@ -64,7 +71,8 @@ beforeEach(async () => {
   tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'holly-apk-'))
   process.env.APP_APK_DIR = tmpDir
 
-  prismaMock.appRelease.findUnique.mockImplementation(async ({ where }: any) => {
+  prismaMock.appRelease.findUnique.mockImplementation(async (args: FindUniqueArgs) => {
+    const where = args.where
     if (where.packageName_versionCode) {
       const { packageName, versionCode } = where.packageName_versionCode
       return store.rows.find((r) => r.packageName === packageName && r.versionCode === versionCode) ?? null
@@ -72,28 +80,30 @@ beforeEach(async () => {
     if (where.id != null) return store.rows.find((r) => r.id === where.id) ?? null
     return null
   })
-  prismaMock.appRelease.findFirst.mockImplementation(async ({ where }: any) => {
+  prismaMock.appRelease.findFirst.mockImplementation(async (args: { where?: { packageName?: string } }) => {
+    const where = args?.where
     const list = store.rows
       .filter((r) => !where?.packageName || r.packageName === where.packageName)
       .sort((a, b) => b.versionCode - a.versionCode)
     return list[0] ?? null
   })
-  prismaMock.appRelease.findMany.mockImplementation(async ({ where }: any) => {
+  prismaMock.appRelease.findMany.mockImplementation(async (args: { where?: { packageName?: string } }) => {
+    const where = args?.where
     return store.rows
       .filter((r) => !where?.packageName || r.packageName === where.packageName)
       .sort((a, b) => (a.packageName === b.packageName ? b.versionCode - a.versionCode : a.packageName.localeCompare(b.packageName)))
   })
-  prismaMock.appRelease.create.mockImplementation(async ({ data }: any) => {
+  prismaMock.appRelease.create.mockImplementation(async (args: { data: Omit<Row, 'id' | 'createdAt'> }) => {
     const row: Row = {
       id: store.nextId++,
-      ...data,
+      ...args.data,
       createdAt: new Date('2026-12-19T00:00:00.000Z'),
     }
     store.rows.push(row)
     return row
   })
-  prismaMock.appRelease.delete.mockImplementation(async ({ where }: any) => {
-    const idx = store.rows.findIndex((r) => r.id === where.id)
+  prismaMock.appRelease.delete.mockImplementation(async (args: { where: { id: number } }) => {
+    const idx = store.rows.findIndex((r) => r.id === args.where.id)
     if (idx < 0) throw new Error('not found')
     return store.rows.splice(idx, 1)[0]
   })
