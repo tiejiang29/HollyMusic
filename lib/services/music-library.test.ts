@@ -61,7 +61,7 @@ const libraryDir = path.join(tmpRoot, 'library')
 process.env.AUDIO_CACHE_DIR = cacheDir
 process.env.AUDIO_LIBRARY_DIR = libraryDir
 
-const { ingestFromCache, findLibrarySong } = await import('@/lib/services/music-library')
+const { ingestFromCache, findLibrarySong, serveFromLibrary } = await import('@/lib/services/music-library')
 const { prisma, backfillMeasuredDuration } = await import('@/lib/db')
 const { parseDurationFromFile } = await import('@/lib/server/audio-integrity')
 
@@ -311,6 +311,74 @@ describe('ingestFromCache 记账档位以字节为准', () => {
     expect(vi.mocked(prisma.librarySong.create).mock.calls[0][0]).toHaveProperty(['data', 'quality'], 'flac')
     // 被替换的旧行与旧文件一起清掉，否则那 2MB 垃圾还占着配额
     expect(prisma.librarySong.delete).toHaveBeenCalledWith({ where: { id: 7 } })
+  })
+
+  it('替换旧音质时旧文件先改名退场（不直接 unlink），旧路径立即让位', async () => {
+    const oldDir = path.join(libraryDir, '旧歌手', '旧专辑')
+    await fsp.mkdir(oldDir, { recursive: true })
+    const oldPath = path.join(oldDir, '旧歌手 - 测试歌.ogg')
+    await fsp.writeFile(oldPath, Buffer.from('OggS\x00\x02old-bytes', 'latin1'))
+    vi.mocked(prisma.librarySong.findMany).mockImplementation(async () => [
+      { id: 7, quality: '128k', durationSec: 225.0, filePath: oldPath } as never
+    ])
+    const content = Buffer.concat([
+      Buffer.from('fLaC\x00\x00\x00"'),
+      Buffer.alloc(1024 * 1024, 0x11),
+    ])
+    await stageCacheFile('ab/flac0003.flac', content, 'audio/flac')
+
+    const result = await ingestFromCache('kw:sm-test:320k', musicInfo, 'flac')
+
+    expect(result.status).toBe('ingested')
+    // 旧路径立刻不可见（新读者不会误读旧文件）
+    await expect(fsp.stat(oldPath)).rejects.toThrow()
+    // 但文件不是直接删掉的：改名成 .old-<时间戳> 留在原位，宽限期后才 unlink（给在途读句柄留时间）
+    const siblings = await fsp.readdir(oldDir)
+    expect(siblings.some(n => n.startsWith('旧歌手 - 测试歌.ogg.old-'))).toBe(true)
+  })
+})
+
+describe('serveFromLibrary ETag / If-Range 续传校验', () => {
+  const content = Buffer.concat([
+    Buffer.from('fLaC\x00\x00\x00"', 'latin1'),
+    Buffer.alloc(64, 0x22),
+  ])
+
+  async function stageLibrarySong() {
+    const abs = path.join(libraryDir, '测试歌手', '测试专辑', '测试歌手 - 测试歌.flac')
+    await fsp.mkdir(path.dirname(abs), { recursive: true })
+    await fsp.writeFile(abs, content)
+    vi.mocked(prisma.librarySong.findFirst).mockImplementation(
+      async () => ({ id: 1, uid: 'kw-sm-test', quality: 'flac', filePath: abs, durationSec: 225 }) as never
+    )
+    return abs
+  }
+
+  it('库内文件响应带强 ETag；If-Range 与之一致 → 206 分片', async () => {
+    const abs = await stageLibrarySong()
+    const stat = await fsp.stat(abs)
+
+    const full = await serveFromLibrary(musicInfo, 'flac', null, false)
+    expect(full?.status).toBe(200)
+    const etag = full!.headers.get('etag')
+    expect(etag).toMatch(/^"[0-9a-f]+-[0-9a-f]+"$/)
+    expect(Buffer.from(await full!.arrayBuffer()).equals(content)).toBe(true)
+
+    const part = await serveFromLibrary(musicInfo, 'flac', 'bytes=4-7', false, etag)
+    expect(part?.status).toBe(206)
+    expect(part!.headers.get('content-range')).toBe(`bytes 4-7/${stat.size}`)
+    expect(Buffer.from(await part!.arrayBuffer()).equals(content.subarray(4, 8))).toBe(true)
+  })
+
+  it('If-Range 对不上（库内文件已被替换）→ 忽略 Range、整段 200 重发', async () => {
+    await stageLibrarySong()
+
+    const resp = await serveFromLibrary(musicInfo, 'flac', 'bytes=4-7', false, '"stale-1"')
+
+    expect(resp?.status).toBe(200)
+    expect(resp!.headers.get('content-range')).toBeNull()
+    expect(resp!.headers.get('content-length')).toBe(String(content.length))
+    expect(Buffer.from(await resp!.arrayBuffer()).equals(content)).toBe(true)
   })
 })
 

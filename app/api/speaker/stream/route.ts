@@ -21,7 +21,7 @@ import { existsSync } from 'fs'
 import { logger } from '@/lib/logger'
 import { resolveMusicInfoById } from '@/lib/db'
 import { musicSourceManager, readSpeakerUrlBudgets } from '@/lib/music-source-manager'
-import { audioServe, buildFullResponse, buildPartialResponse, buildUnsatisfiable, parseRange, resolvePaths } from '@/lib/audio-serve'
+import { audioServe, buildFullResponse, buildPartialResponse, buildUnsatisfiable, parseRange, resolvePaths, fileEtag } from '@/lib/audio-serve'
 import type { UpstreamUrlResolver } from '@/lib/audio-serve'
 import { verifyShareAudioToken } from '@/lib/services/auth'
 import { parseIntervalToSeconds } from '@/lib/types/player'
@@ -49,10 +49,11 @@ function nominalBytesPerSec(quality: string): number {
 /** Range 语义与 `/api/audio` 共用 audio-serve 的那套构造，不另写一份 */
 async function serveFile(filePath: string, contentType: string, rangeHeader: string | null, isHead: boolean): Promise<Response> {
   const stat = await fsp.stat(filePath)
+  const etag = fileEtag(stat.size, stat.mtimeMs)
   const range = parseRange(rangeHeader, stat.size)
   if (range === 'unsatisfiable') return buildUnsatisfiable(stat.size)
-  if (range === null) return buildFullResponse(filePath, stat.size, contentType, isHead)
-  return buildPartialResponse(filePath, stat.size, contentType, range, isHead)
+  if (range === null) return buildFullResponse(filePath, stat.size, contentType, isHead, 0, etag)
+  return buildPartialResponse(filePath, stat.size, contentType, range, isHead, etag)
 }
 
 /** 在新起点附近最多找这么远就认输（一帧 1KB 量级，32KB 足够跨过几十帧） */
@@ -94,7 +95,7 @@ async function serveLocalMp3(
     文件字节: stat.size, 码率来源: plan.from, 每秒字节: plan.bytesPerSec,
   })
   if (!seek.aligned) logger.warn('[speaker/stream] 没找到帧首，按粗偏移发（设备可能不出声）', { 歌曲: name })
-  return buildFullResponse(filePath, stat.size - seek.start, contentType, isHead, seek.start)
+  return buildFullResponse(filePath, stat.size - seek.start, contentType, isHead, seek.start, fileEtag(stat.size, stat.mtimeMs))
 }
 
 /**
@@ -121,6 +122,8 @@ function asFullTail(res: Response, start: number, isHead: boolean): Response {
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'public, max-age=3600',
   })
+  const etag = res.headers.get('etag')
+  if (etag) headers.set('ETag', etag)
   return new Response(isHead ? null : res.body, { status: 200, headers })
 }
 

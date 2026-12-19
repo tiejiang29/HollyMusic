@@ -25,7 +25,8 @@ import type { LibrarySong } from '@/lib/generated/prisma'
 import { logger } from '@/lib/logger'
 import { isIncompleteTrial, judgePayloadLength, minDeclaredBytes, parseDurationFromFile } from '@/lib/server/audio-integrity'
 import { judgeUpstreamPayload, readHeadBytes, extFromContainer, mimeFromAudioExt } from '@/lib/server/audio-sniff'
-import { getAudioServeConfig, buildFullResponse, buildPartialResponse, buildUnsatisfiable, parseRange, removeAudioCacheFiles, extFromContentType } from '@/lib/audio-serve'
+import { getAudioServeConfig, buildFullResponse, buildPartialResponse, buildUnsatisfiable, parseRange, removeAudioCacheFiles, extFromContentType, fileEtag, ifRangeAllowsPartial } from '@/lib/audio-serve'
+import { getLyricSidecarPath, getTranslationLyricSidecarPath } from '@/lib/server/lyric-cache'
 import { sanitizeFilename, extForQuality } from '@/lib/server/download-utils'
 import { QUALITY_ORDER, getAvailableQualities, qualityFromBytes } from '@/lib/quality-options'
 import { songIdentity } from '@/lib/song-identity'
@@ -285,7 +286,7 @@ export async function ingestFromCache(cacheKey: string, musicInfo: MusicInfo, qu
     // 删除被替换的同录音旧文件与登记行（新音质更高才走到这里）
     for (const old of sameRecording) {
       if (old.filePath !== destPath) {
-        await removeAudioCacheFiles(old.filePath).catch(() => {})
+        await retireReplacedLibraryFile(old.filePath)
       }
       await prisma.librarySong.delete({ where: { id: old.id } }).catch(() => {})
     }
@@ -356,6 +357,47 @@ async function moveFileWithRetry(src: string, dest: string, retries = 3): Promis
     }
   }
   return false
+}
+
+/** 被替换旧文件的宽限期：给还在读旧 inode 的在途交付留足读完的时间 */
+const REPLACED_FILE_GRACE_MS = 5 * 60 * 1000
+
+/**
+ * 退场被更高音质替换的旧库文件：**先改名再延迟删除**，不直接 unlink。
+ *
+ * 为什么不能直接删：2026-12-13 线上那次「播到 00:31 卡住」，就是 128k 兜底文件
+ * 刚入库 11 秒后就被 flac 升级替换并 unlink —— 在途交付读的路径瞬间消失，
+ * 而客户端拿缓存旧前缀续传时服务端已经换成新文件，两个文件的字节拼成了一条流。
+ * 改名成 `.old-<时间戳>` 后：新读者再也找不到旧路径（不会误读旧文件），
+ * 已经打开旧 inode 的在途流照常读完；过了宽限期再删。删除失败只留孤儿文件，
+ * 不影响入库结果。
+ */
+async function retireReplacedLibraryFile(oldPath: string): Promise<void> {
+  // 歌词边车（新文件入库时按新路径另建，旧的一并清掉）
+  await Promise.all([
+    fsp.unlink(getLyricSidecarPath(oldPath)).catch(() => {}),
+    fsp.unlink(getTranslationLyricSidecarPath(oldPath)).catch(() => {}),
+  ])
+
+  let target = oldPath
+  try {
+    const retired = `${oldPath}.old-${Date.now()}`
+    await fsp.rename(oldPath, retired)
+    target = retired
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return // 文件本来就不在（如历史数据/已被清理）
+    // rename 失败（Windows 占用等）：退回直接删，删不掉也只留孤儿
+    logger.warn(`[music-library] 旧文件改名退场失败（${code}），改走直接删除: ${oldPath}`)
+  }
+
+  const timer = setTimeout(() => {
+    fsp.unlink(target).catch(err => {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT') logger.warn(`[music-library] 被替换旧文件延迟删除失败（留作孤儿）: ${target}`, err)
+    })
+  }, REPLACED_FILE_GRACE_MS)
+  timer.unref?.()
 }
 
 // ============================================================================
@@ -469,7 +511,9 @@ export async function serveFromLibrary(
   musicInfo: MusicInfo,
   requestedQuality: QualityType,
   rangeHeader: string | null,
-  isHead: boolean
+  isHead: boolean,
+  /** 请求的 If-Range 头（可选）：与库内文件指纹对不上时忽略 Range、整段重发 200 */
+  ifRangeHeader: string | null = null
 ): Promise<Response | null> {
   const row = await findLibrarySong(musicInfo)
   if (!row) return null
@@ -479,10 +523,14 @@ export async function serveFromLibrary(
   const stat = await fsp.stat(row.filePath).catch(() => null)
   if (!stat) return null
   const contentType = contentTypeForFile(row.filePath)
-  const range = parseRange(rangeHeader, stat.size)
+  // 强 ETag（size+mtime）：库内文件被更高音质替换后指纹必变。客户端拿旧前缀来续传时
+  // 对不上 → 忽略 Range 整段重发，绝不把新旧两份文件的字节拼成一条流
+  const etag = fileEtag(stat.size, stat.mtimeMs)
+  const effectiveRangeHeader = ifRangeAllowsPartial(ifRangeHeader, etag) ? rangeHeader : null
+  const range = parseRange(effectiveRangeHeader, stat.size)
   if (range === 'unsatisfiable') return buildUnsatisfiable(stat.size)
-  if (range === null) return buildFullResponse(row.filePath, stat.size, contentType, isHead)
-  return buildPartialResponse(row.filePath, stat.size, contentType, range, isHead)
+  if (range === null) return buildFullResponse(row.filePath, stat.size, contentType, isHead, 0, etag)
+  return buildPartialResponse(row.filePath, stat.size, contentType, range, isHead, etag)
 }
 
 async function fileExists(p: string): Promise<boolean> {

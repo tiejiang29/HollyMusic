@@ -60,7 +60,7 @@ vi.mock('@/lib/server/audio-integrity', async () => {
   }
 })
 
-const { audioServe, _resetAudioServeConfigForTest } = await import('@/lib/audio-serve')
+const { audioServe, _resetAudioServeConfigForTest, fileEtag } = await import('@/lib/audio-serve')
 const { logger } = await import('@/lib/logger')
 const { prisma } = await import('@/lib/db')
 const { sourceHealth } = await import('@/lib/server/source-health')
@@ -1184,6 +1184,137 @@ describe('AudioServe.serve() 命中磁盘缓存（回归保护）', () => {
     expect(resp.headers.get('content-type')).toContain('audio/flac')
     expect(prisma.audioCache.delete).not.toHaveBeenCalled()
     expect(Buffer.from(await resp.arrayBuffer()).equals(data)).toBe(true)
+  })
+})
+
+// ===========================================================================
+// ETag / If-Range：文件被替换后的续传校验（2026-12-13 线上事故）
+// ===========================================================================
+
+describe('AudioServe.serve() ETag / If-Range 续传校验', () => {
+  const data = Buffer.concat([
+    Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00', 'latin1'),
+    Buffer.from('cached-audio-bytes-0123456789', 'latin1'),
+  ])
+
+  async function stage(rel: string, buf: Buffer, cacheKey: string) {
+    const filePath = path.join(cacheDir, rel)
+    await fsp.mkdir(path.dirname(filePath), { recursive: true })
+    await fsp.writeFile(filePath, buf)
+    vi.mocked(prisma.audioCache.findUnique).mockImplementation(
+      async () =>
+        ({
+          cacheKey,
+          filePath: rel,
+          size: buf.length,
+          contentType: 'audio/mpeg',
+        }) as never
+    )
+    return filePath
+  }
+
+  it('磁盘命中响应带强 ETag（size+mtime 指纹），整文件与 206 分片一致', async () => {
+    const filePath = await stage('ab/etag0001.mp3', data, 'kw:etag1:320k')
+    const stat = await fsp.stat(filePath)
+    const expected = fileEtag(stat.size, stat.mtimeMs)
+    expect(expected).toMatch(/^"[0-9a-f]+-[0-9a-f]+"$/)
+
+    const full = await audioServe.serve({
+      cacheKey: 'kw:etag1:320k',
+      upstreamUrlResolver: resolver(),
+      rangeHeader: null,
+      isHead: false,
+    })
+    expect(full.headers.get('etag')).toBe(expected)
+    await full.arrayBuffer()
+
+    const part = await audioServe.serve({
+      cacheKey: 'kw:etag1:320k',
+      upstreamUrlResolver: resolver(),
+      rangeHeader: 'bytes=5-9',
+      isHead: false,
+    })
+    expect(part.status).toBe(206)
+    expect(part.headers.get('etag')).toBe(expected)
+    await part.arrayBuffer()
+  })
+
+  it('If-Range 与当前文件指纹一致 → 照常 206 分片', async () => {
+    const filePath = await stage('ab/etag0002.mp3', data, 'kw:etag2:320k')
+    const stat = await fsp.stat(filePath)
+    const etag = fileEtag(stat.size, stat.mtimeMs)
+
+    const resp = await audioServe.serve({
+      cacheKey: 'kw:etag2:320k',
+      upstreamUrlResolver: resolver(),
+      rangeHeader: 'bytes=5-9',
+      ifRangeHeader: etag,
+      isHead: false,
+    })
+    expect(resp.status).toBe(206)
+    expect(resp.headers.get('content-range')).toBe(`bytes 5-9/${data.length}`)
+    expect(Buffer.from(await resp.arrayBuffer()).equals(data.subarray(5, 10))).toBe(true)
+  })
+
+  it('If-Range 对不上（文件已被替换）→ 忽略 Range、整段 200 重发，不拼接两个文件的字节', async () => {
+    const filePath = await stage('ab/etag0003.mp3', data, 'kw:etag3:320k')
+    const resp = await audioServe.serve({
+      cacheKey: 'kw:etag3:320k',
+      upstreamUrlResolver: resolver(),
+      rangeHeader: 'bytes=5-9',
+      ifRangeHeader: '"deadbeef-1"',
+      isHead: false,
+    })
+    expect(resp.status).toBe(200)
+    expect(resp.headers.get('content-range')).toBeNull()
+    expect(resp.headers.get('content-length')).toBe(String(data.length))
+    const stat = await fsp.stat(filePath)
+    expect(resp.headers.get('etag')).toBe(fileEtag(stat.size, stat.mtimeMs))
+    expect(Buffer.from(await resp.arrayBuffer()).equals(data)).toBe(true)
+  })
+
+  it('If-Range 是弱校验（W/）或日期 → 同样按不匹配处理，整段重发', async () => {
+    await stage('ab/etag0004.mp3', data, 'kw:etag4:320k')
+    for (const ifRange of ['W/"1-1"', 'Wed, 21 Oct 2015 07:28:00 GMT']) {
+      const resp = await audioServe.serve({
+        cacheKey: 'kw:etag4:320k',
+        upstreamUrlResolver: resolver(),
+        rangeHeader: 'bytes=5-9',
+        ifRangeHeader: ifRange,
+        isHead: false,
+      })
+      expect(resp.status).toBe(200)
+      await resp.arrayBuffer()
+    }
+  })
+
+  it('进行中的跟随交付 → Cache-Control: no-store（不把可能截断的前缀存进客户端缓存）', async () => {
+    mockSlowUpstream(makeChunks(10_000, 2), 5)
+    const resp = await audioServe.serve({
+      cacheKey: 'kw:etag5:320k',
+      upstreamUrlResolver: resolver(),
+      rangeHeader: 'bytes=0-',
+      isHead: false,
+    })
+    expect(resp.status).toBe(206)
+    expect(resp.headers.get('cache-control')).toBe('no-store')
+    await resp.arrayBuffer()
+  })
+
+  it('进行中的跟随交付带了 If-Range → 无从校验指纹，忽略 Range 整段 200 重发', async () => {
+    const { total } = mockSlowUpstream(makeChunks(10_000, 2), 5)
+    const resp = await audioServe.serve({
+      cacheKey: 'kw:etag6:320k',
+      upstreamUrlResolver: resolver(),
+      rangeHeader: 'bytes=100-199',
+      ifRangeHeader: '"old-1"',
+      isHead: false,
+    })
+    expect(resp.status).toBe(200)
+    expect(resp.headers.get('content-length')).toBe(String(total))
+    expect(resp.headers.get('content-range')).toBeNull()
+    const body = Buffer.from(await resp.arrayBuffer())
+    expect(body.length).toBe(total)
   })
 })
 

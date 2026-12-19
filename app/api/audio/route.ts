@@ -65,6 +65,8 @@ async function handleAudio(request: NextRequest, isHead: boolean): Promise<Respo
   // 鉴权前置：登录会话优先；匿名仅放行分享页签发的 st token（绑定 uid+quality）。
   // 放在 ensureInitialized 之前，未认证请求不触发磁盘/上游初始化。
   const rangeHeader = request.headers.get('range')
+  // 续传校验：客户端拿旧前缀来续传时会带 If-Range（缓存里的 ETag）；文件已被替换则指纹对不上
+  const ifRangeHeader = request.headers.get('if-range')
   const authState = await getAuthState(request)
   if (!authState.authenticated) {
     const shareToken = searchParams.get('st') ?? ''
@@ -103,7 +105,7 @@ async function handleAudio(request: NextRequest, isHead: boolean): Promise<Respo
     const cacheKey = `${musicInfo.source}:${musicInfo.songmid}:${quality}`
 
     // 本地优先 ①：音乐库命中（uid 精确 → 跨平台模糊），库内音质 ≥ 请求档即服务
-    const libraryResp = await serveFromLibrary(musicInfo, quality, rangeHeader, isHead)
+    const libraryResp = await serveFromLibrary(musicInfo, quality, rangeHeader, isHead, ifRangeHeader)
     if (libraryResp) return libraryResp
 
     // URL resolver 下沉到 audioServe 内部：只在真正 miss 时调用一次。
@@ -151,6 +153,7 @@ async function handleAudio(request: NextRequest, isHead: boolean): Promise<Respo
       firstByteTimeoutMs: compositeEnabled ? composite.headerMs : undefined,
       swapChainTimeoutMs: compositeEnabled ? composite.chainMs : undefined,
       rangeHeader,
+      ifRangeHeader,
       isHead,
       intervalSec: parseIntervalToSeconds(musicInfo.interval),
       // 试听片段早判的对照基准：这首歌各档位声明的最小字节数（认不出就不校验）

@@ -353,6 +353,8 @@ class AudioServe {
     cacheKey: string
     upstreamUrlResolver: UpstreamUrlResolver
     rangeHeader: string | null
+    /** 请求的 If-Range 头（可选）。文件指纹对不上时忽略 Range、整段重发 200 */
+    ifRangeHeader?: string | null
     isHead: boolean
     intervalSec: number
     minDeclaredBytes?: number | null
@@ -393,7 +395,8 @@ class AudioServe {
       opts.rangeHeader,
       opts.isHead,
       opts.intervalSec,
-      opts.onServedFromDisk
+      opts.onServedFromDisk,
+      opts.ifRangeHeader ?? null
     )
     if (complete) {
       this.runPostCacheTask(opts.cacheKey, opts.onCached)
@@ -439,8 +442,11 @@ class AudioServe {
     }
 
     // 5. 计算 serve 范围
+    // 进行中的流没有稳定 ETag（文件还在写、mtime 一直在变），带了 If-Range 就无从验证：
+    // 按 HTTP 语义忽略 Range、整段重发，绝不拿旧前缀去接一个可能已被替换的文件
     const size = entry.size
-    const range = parseRange(opts.rangeHeader, size)
+    const followRangeHeader = ifRangeAllowsPartial(opts.ifRangeHeader, null) ? opts.rangeHeader : null
+    const range = parseRange(followRangeHeader, size)
     if (range === 'unsatisfiable') return buildUnsatisfiable(size)
 
     const serveRange = range === null ? { start: 0, end: size - 1 } : range
@@ -497,7 +503,8 @@ class AudioServe {
     rangeHeader: string | null,
     isHead: boolean,
     intervalSec: number,
-    onServedFromDisk?: (info: { filePath: string; size: number; contentType: string }) => void
+    onServedFromDisk?: (info: { filePath: string; size: number; contentType: string }) => void,
+    ifRangeHeader: string | null = null
   ): Promise<Response | null> {
     try {
       const record = await prisma.audioCache.findUnique({ where: { cacheKey } })
@@ -555,13 +562,18 @@ class AudioServe {
       // （线上实测 `kw:41374994:flac` 记的是 audio/mpeg，而首块魔数是 fLaC），缓存命中路径
       // 不重新嗅探就直接发头，不嗅探的播放器/车机会照抄这个值。
       const contentType = mimeFromAudioExt(path.extname(filePath)) ?? record.contentType ?? 'audio/mpeg'
-      const range = parseRange(rangeHeader, size)
+      // 强 ETag（size+mtime）：文件被更高音质替换后指纹必变。客户端拿旧前缀来续传
+      // （Range + If-Range）时指纹对不上 → 忽略 Range 整段重发，绝不把两个文件的字节拼成一条流
+      const stat = await fsp.stat(filePath)
+      const etag = fileEtag(stat.size, stat.mtimeMs)
+      const effectiveRangeHeader = ifRangeAllowsPartial(ifRangeHeader, etag) ? rangeHeader : null
+      const range = parseRange(effectiveRangeHeader, size)
       // 本地文件交付（整文件或分片）都要告诉外层：外层要能在**同一套字节空间**里
       // 响应续传的 Range，否则"打过标签的前半 + 没打的后半"会拼成坏文件。
       if (!isHead) onServedFromDisk?.({ filePath, size, contentType })
       if (range === 'unsatisfiable') return buildUnsatisfiable(size)
-      if (range === null) return buildFullResponse(filePath, size, contentType, isHead)
-      return buildPartialResponse(filePath, size, contentType, range, isHead)
+      if (range === null) return buildFullResponse(filePath, size, contentType, isHead, 0, etag)
+      return buildPartialResponse(filePath, size, contentType, range, isHead, etag)
     } catch (e) {
       logger.error(`[AudioServe] tryServeFromDisk 失败 ${cacheKey}:`, e)
       return null
@@ -1499,6 +1511,33 @@ export interface RangeSpec {
   end: number
 }
 
+/**
+ * 文件内容指纹（强 ETag）：`size-mtimeMs`。
+ *
+ * 音质升级替换文件后 size/mtime 必变，指纹跟着变；客户端拿旧前缀来续传时
+ * 靠它（If-Range）就能被识破——见 [ifRangeAllowsPartial] 与 2026-12-13 线上
+ * 「两个文件的字节拼成一条流」那次事故。
+ */
+export function fileEtag(size: number, mtimeMs: number): string {
+  return `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`
+}
+
+/**
+ * If-Range 校验：true = 允许按 Range 回 206；false = 必须忽略 Range、整段重发 200。
+ *
+ * - 没带 If-Range：放行（旧客户端行为不变）
+ * - 带了：只认**强比较且完全相等**的 ETag；`W/` 弱校验、HTTP 日期形式、
+ *   没有 ETag（如进行中的跟随流）一律不算匹配 —— 宁可整段重发多花一次流量，
+ *   也不把"旧文件的前缀 + 新文件的后缀"拼成一条流交给播放器。
+ */
+export function ifRangeAllowsPartial(ifRangeHeader: string | null | undefined, etag: string | null): boolean {
+  if (!ifRangeHeader) return true
+  const v = ifRangeHeader.trim()
+  if (!v) return true
+  if (!etag || etag.startsWith('W/')) return false
+  return v === etag
+}
+
 /** 解析 Range 头。null = 无 Range；'unsatisfiable' = 416；对象 = 有效范围 */
 export function parseRange(rangeHeader: string | null, size: number): RangeSpec | 'unsatisfiable' | null {
   if (!rangeHeader || !rangeHeader.startsWith('bytes=')) return null
@@ -1617,7 +1656,9 @@ export function buildPartialResponse(
   size: number,
   contentType: string,
   range: RangeSpec,
-  isHead: boolean
+  isHead: boolean,
+  /** 文件指纹（见 fileEtag）；给了就带 ETag，客户端续传才有东西可校验 */
+  etag?: string | null
 ): Response {
   const contentLength = range.end - range.start + 1
   const headers: Record<string, string> = {
@@ -1627,6 +1668,7 @@ export function buildPartialResponse(
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'public, max-age=3600',
   }
+  if (etag) headers['ETag'] = etag
   if (isHead) return new Response(null, { status: 206, headers })
   const stream = fs.createReadStream(filePath, { start: range.start, end: range.end })
   return new Response(wrapFileStream(stream), { status: 206, headers })
@@ -1675,7 +1717,10 @@ function buildFollowResponse(
     'Content-Type': contentType,
     'Content-Length': String(contentLength),
     'Accept-Ranges': 'bytes',
-    'Cache-Control': 'public, max-age=3600',
+    // 进行中的交付**不能进客户端 HTTP 缓存**：这条响应可能被中途掐断/换文件，
+    // 缓存下来的旧前缀会在下次续传时被拼到别的文件上（2026-12-13 事故）。
+    // 落盘完成后的磁盘命中路径自带 ETag + max-age，续传/拖动体验不受影响。
+    'Cache-Control': 'no-store',
   }
   if (isRangeRequest) {
     headers['Content-Range'] = `bytes ${serveRange.start}-${serveRange.end}/${size}`
@@ -1756,7 +1801,9 @@ export function buildFullResponse(
   contentType: string,
   isHead: boolean,
   /** 从文件的第几个字节开始发（音箱 seek 用：那条流本身就是"从中间开始的一首歌"，不是原文件的区间） */
-  start = 0
+  start = 0,
+  /** 文件指纹（见 fileEtag）；给了就带 ETag */
+  etag?: string | null
 ): Response {
   const headers: Record<string, string> = {
     'Content-Type': contentType,
@@ -1764,6 +1811,7 @@ export function buildFullResponse(
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'public, max-age=3600',
   }
+  if (etag) headers['ETag'] = etag
   if (isHead) return new Response(null, { status: 200, headers })
   const stream = start > 0 ? fs.createReadStream(filePath, { start }) : fs.createReadStream(filePath)
   return new Response(wrapFileStream(stream), { status: 200, headers })

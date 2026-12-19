@@ -70,8 +70,10 @@ vi.mock('@/lib/audio-serve', async () => {
         return audioServeResponse
       }),
     },
-    // 路由要用真 parseRange（区间语义必须和 audioServe 一处定义）
+    // 路由要用真 parseRange / ETag 判据（区间与续传语义必须和 audioServe 一处定义）
     parseRange: real.parseRange,
+    fileEtag: real.fileEtag,
+    ifRangeAllowsPartial: real.ifRangeAllowsPartial,
   }
 })
 

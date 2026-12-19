@@ -40,6 +40,8 @@ vi.mock('@/lib/audio-serve', () => ({
   audioServe: { serve: h.serve, ensureInitialized: vi.fn() },
   buildFullResponse: h.full, buildPartialResponse: h.partial, buildUnsatisfiable: h.unsat, parseRange: h.parseRange,
   resolvePaths: h.resolvePaths,
+  // 纯函数，按真实实现同式即可（构造器本身已被上面的 spy 换掉，只关心不炸）
+  fileEtag: (size: number, mtimeMs: number) => `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`,
 }))
 vi.mock('fs/promises', () => ({ default: { stat: h.stat } }))
 // 只换掉 manager 那个单例，`readSpeakerUrlBudgets` 要用**真实现**：这条测的就是"路由有没有把

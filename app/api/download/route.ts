@@ -6,7 +6,7 @@ import { requireUser, AuthError } from '@/lib/services/user-context'
 import { logger } from '@/lib/logger'
 import { resolveMusicInfoById } from '@/lib/db'
 import { musicSourceManager } from '@/lib/music-source-manager'
-import { audioServe, parseRange } from '@/lib/audio-serve'
+import { audioServe, parseRange, fileEtag, ifRangeAllowsPartial } from '@/lib/audio-serve'
 import type { UpstreamUrlResolver } from '@/lib/audio-serve'
 import { cacheNativeLyricForMusic } from '@/lib/services/lyrics'
 import { getCoverBytesById } from '@/lib/services/cover'
@@ -117,6 +117,8 @@ async function handleDownloadByUid(
   // 3.5 本地优先：音乐库命中（uid 精确 → 跨平台模糊，音质 ≥ 请求档）直接发文件
   //     复用库内音质构造文件名扩展名（后端组装，不信任前端输入）
   const rangeHeader = request.headers.get('range')
+  // 续传校验：与 /api/audio 同一口径 —— 文件指纹（If-Range）对不上就忽略 Range 整段重发
+  const ifRangeHeader = request.headers.get('if-range')
   const libraryRow = await findLibrarySong(musicInfo)
   if (libraryRow && shouldServeLibraryFile(libraryRow, quality, musicInfo.types)) {
     const fstat = await stat(libraryRow.filePath).catch(() => null)
@@ -126,12 +128,16 @@ async function handleDownloadByUid(
       )
       const contentType = contentTypeForPath(libraryRow.filePath)
       const disposition = buildContentDisposition(libFilename)
+      const effectiveRangeHeader = ifRangeAllowsPartial(
+        ifRangeHeader,
+        fileEtag(fstat.size, fstat.mtimeMs)
+      ) ? rangeHeader : null
       logger.info(`[download] library 命中 uid=${uid} file=${libraryRow.filePath}`)
       // 正本同样只做"交付侧换链头"，**绝不写库文件本身** —— 它是全库里最不可重建的数据。
       // 改写不成（非 flac / 链头异常 / 封面歌词缺失）就退回下面这条原样直发，字节行为与今天一致。
       const tagged = await deliverTaggedFile({
         served: { filePath: libraryRow.filePath, size: fstat.size, contentType },
-        musicInfo, uid, disposition, rangeHeader,
+        musicInfo, uid, disposition, rangeHeader: effectiveRangeHeader,
       })
       if (tagged) return tagged
       return new NextResponse(createReadStream(libraryRow.filePath) as unknown as ReadableStream, {
@@ -157,6 +163,7 @@ async function handleDownloadByUid(
     cacheKey,
     upstreamUrlResolver,
     rangeHeader,
+    ifRangeHeader,
     isHead: false,
     intervalSec: parseIntervalToSeconds(musicInfo.interval),
     minDeclaredBytes: computeMinDeclaredBytes(musicInfo.types?.map(t => t.size)),
@@ -183,8 +190,12 @@ async function handleDownloadByUid(
   // 7.5 元数据打标：只要这次是从本地文件交付就尝试改写（含续传的 Range，见 deliverTaggedFile
   //     里的字节空间换算）。任何一步不成都原样交付 —— 元数据是增益，不是下载的前置条件。
   if (servedFromDisk) {
+    // If-Range 对不上时 audioServe 会忽略 Range 回 200 整段：打标交付也按同一决定走，
+    // 否则打标那条会把被忽略的 Range 又捡回来
+    const ignoredByIfRange = Boolean(ifRangeHeader && rangeHeader && audioResp.status !== 206)
     const tagged = await deliverTaggedFile({
-      served: servedFromDisk, musicInfo, uid, disposition, rangeHeader,
+      served: servedFromDisk, musicInfo, uid, disposition,
+      rangeHeader: ignoredByIfRange ? null : rangeHeader,
     })
     if (tagged) return tagged
   }
