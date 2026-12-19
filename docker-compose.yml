@@ -23,6 +23,8 @@ services:
       - AUDIO_CACHE_DIR=/app/data/cache
       - AUDIO_LIBRARY_DIR=/app/data/library
       - AUDIO_LIBRARY_QUOTA_GB=20
+      # 安卓 OTA 安装包目录（落在 ./data 持久化卷下，重建容器不丢已发布的 APK）
+      - APP_APK_DIR=/app/data/apk
     volumes:
       # 本地目录映射（方便编辑）
       - ./custom-sources:/app/custom-sources

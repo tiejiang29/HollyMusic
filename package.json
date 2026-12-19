@@ -42,6 +42,7 @@
     "prisma:migrate": "prisma migrate dev",
     "release:prepare": "node scripts/prepare-release.mjs",
     "release:check": "node scripts/check-release-metadata.mjs",
+    "ota:publish": "node scripts/publish-apk.mjs",
     "analyze": "ANALYZE=true next build"
   },
   "dependencies": {

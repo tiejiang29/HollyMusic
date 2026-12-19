@@ -457,3 +457,21 @@ model ApiInterfaceProbe {
 
   @@index([interfaceId, createdAt])
 }
+
+/// 安卓客户端 OTA 发布记录：按包名分通道（phone=com.tiejiang.hollymusic / car=com.luna.music）。
+/// APK 文件落盘在 APP_APK_DIR（默认 data/apk/），本表只存元数据与校验值。
+model AppRelease {
+  id          Int      @id @default(autoincrement())
+  packageName String
+  versionCode Int
+  versionName String
+  fileName    String
+  fileSize    Int
+  sha256      String
+  changelog   String   @default("")
+  force       Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  @@unique([packageName, versionCode])
+  @@index([packageName, versionCode])
+}
