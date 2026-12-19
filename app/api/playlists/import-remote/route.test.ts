@@ -1,8 +1,8 @@
 /**
  * app/api/playlists/import-remote/route.ts 集成测试
  *
- * 重点守「平台歌单导入的副本必须标记 collected=true」——App 绿心收藏走的就是这条路径，
- * 漏标会让副本落到前端的「自建歌单」分组（回归用例）。
+ * 重点守「平台歌单导入建的是普通自建歌单（不标 collected=true）」——导入的歌单要落进
+ * 安卓/前端的「自建歌单（我的歌单）」分组，只有站内收藏他人歌单（collect）才进「收藏歌单」。
  * 通过 vi.mock 隔离鉴权 / 歌单服务 / 发现页详情，不触达真实 DB/网络。
  */
 
@@ -29,7 +29,7 @@ vi.mock('@/lib/services/user-context', () => ({
 }))
 
 const { createPlaylist, addSongsToPlaylist } = vi.hoisted(() => ({
-  createPlaylist: vi.fn(async (username: string, name: string) => ({ id: 77, name, username, collected: true })),
+  createPlaylist: vi.fn(async (username: string, name: string) => ({ id: 77, name, username, collected: false })),
   addSongsToPlaylist: vi.fn(async () => {}),
 }))
 vi.mock('@/lib/services/playlist-service', () => ({ createPlaylist, addSongsToPlaylist }))
@@ -66,7 +66,7 @@ beforeEach(() => {
 })
 
 describe('POST /api/playlists/import-remote', () => {
-  it('平台链接导入：副本以 collected=true 创建（否则会落在「自建歌单」分组）', async () => {
+  it('平台链接导入：按普通自建歌单创建（不标 collected，落「自建歌单」分组）', async () => {
     const res = await POST(post({ url: 'https://music.163.com/playlist?id=18129092448' }))
     const json = await res.json()
 
@@ -75,15 +75,16 @@ describe('POST /api/playlists/import-remote', () => {
     const [username, name, opts] = createPlaylist.mock.calls[0]
     expect(username).toBe('tester')
     expect(name).toBe('国风电音 · 倚马独行于快意江湖')
-    expect(opts).toEqual({ collected: true })
+    // 不传 collected（默认 false = 自建歌单），否则会落到「收藏歌单」分组
+    expect(opts).toBeUndefined()
     expect(addSongsToPlaylist).toHaveBeenCalledWith(77, 'tester', ['wy-1', 'wy-2'])
     expect(json.data).toMatchObject({ playlistId: 77, source: 'wy', sourcePlaylistId: '18129092448', imported: 2 })
   })
 
-  it('显式传 name 时优先用调用方的名字，仍带 collected=true', async () => {
+  it('显式传 name 时优先用调用方的名字，仍不标 collected', async () => {
     await POST(post({ source: 'wy', id: '18129092448', name: '  我的名字  ' }))
     expect(createPlaylist.mock.calls[0][1]).toBe('我的名字')
-    expect(createPlaylist.mock.calls[0][2]).toEqual({ collected: true })
+    expect(createPlaylist.mock.calls[0][2]).toBeUndefined()
   })
 
   it('歌单不存在/为空 → 404，不建歌单', async () => {

@@ -116,7 +116,7 @@ export async function POST(request: NextRequest) {
     // 条目 uid 用存储键（kg 以 hash 为主键），保证与 MusicInfo 行精确关联
     const uids = songs.map(s => `${s.source}-${getStorageSongmidForMusicInfo(s)}`)
 
-    const playlist = await createPlaylist(user.username, name.trim(), { collected: true })
+    const playlist = await createPlaylist(user.username, name.trim())
     await addSongsToPlaylist(playlist.id, user.username, uids)
 
     logger.info(
