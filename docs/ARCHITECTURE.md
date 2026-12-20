@@ -515,7 +515,7 @@ UA 不必冒充客户端（实测我们那串老 UA 同样出 20 条）。tx 的
 | GET | `/api/discover/toplists?source=&scope=` | 排行榜列表 | user |
 | GET | `/api/discover/toplists/[id]` | 榜单详情 | user |
 | GET | `/api/discover/trending` | 大家都在听（五平台热歌去重合成） | user |
-| GET | `/api/recommend/guess?size=&page=` | 猜我喜欢（本地画像推荐，同日结果稳定） | user |
+| GET | `/api/recommend/guess?size=&page=` | 猜我喜欢（本地画像推荐：歌手/专辑 + 曲风标签画像，同日结果稳定） | user |
 | GET | `/api/music/alternatives` | 换源候选（其他平台同款歌） | user |
 
 > **QQ 歌单上游的实测能力**（前端会话 2026-10-17 首报，我 2026-10-20 逐参数复核并扩展；完整判据与读数在 gitignored 的 `my/discovery-verify-backend-20261017.md`）
@@ -778,6 +778,7 @@ Android / Subsonic 客户端走完全相同的 `/api/audio` 入口（Subsonic �
 | `AudioCache` | 磁盘缓存索引 | cacheKey、filePath、size、contentType、lastAccessAt（LRU 依据） |
 | `LibrarySong` | 本地音乐库登记 | dedupeKey（归一化歌名\|主歌手）、uid、quality、filePath、durationSec |
 | `RecommendTask` | AI 推荐任务 | status、progressJson、addedUids（支持回滚） |
+| `SongTag` | 单曲曲风标签（离线批量打标写入，identity 主键） | tagsJson（曲风/语种/年代/情绪）、confidence、source、status、taxonomyVersion、model |
 | `ApiInterface` | 运行时接口目录与启停选择 | platform、endpoint、method、requestShapeHash、dedupeKey、keyHash、sourcesJson、enabled、调用/网络/响应/地址计数、最近业务回包 |
 | `ApiInterfaceProbe` | 单接口测试历史（append-only） | interfaceId、source、platform、quality、songmid、outcome、latencyMs、HTTP/code/msg、urlHost、container、detail |
 

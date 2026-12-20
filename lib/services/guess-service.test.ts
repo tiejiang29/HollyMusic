@@ -8,6 +8,7 @@ const { getStorageSongmidForMusicInfo, prisma } = vi.hoisted(() => ({
     favorite: { findMany: vi.fn() },
     playlist: { findMany: vi.fn() },
     playlistEntry: { findMany: vi.fn() },
+    songTag: { findMany: vi.fn() },
   },
 }))
 
@@ -18,7 +19,9 @@ vi.mock('@/lib/logger', () => ({ logger: { debug: vi.fn(), info: vi.fn(), warn: 
 const {
   splitSinger, hashSeed, mulberry32, dayKey, recencyDecay, songIdentity,
   rankCandidates, buildAffinityContext, guessYouLike, shuffle,
+  insertExplorations,
 } = await import('./guess-service')
+const { clearTagIndexCache } = await import('./song-tag')
 
 import type { MusicInfo } from '@/lib/types/music'
 
@@ -217,6 +220,8 @@ describe('buildAffinityContext', () => {
     prisma.playHistory.findMany.mockResolvedValue([])
     prisma.favorite.findMany.mockResolvedValue([])
     prisma.playlist.findMany.mockResolvedValue([])
+    prisma.songTag.findMany.mockResolvedValue([])
+    clearTagIndexCache()
   })
 
   it('播放/收藏/歌单三类信号加权，并收集 knownUids', async () => {
@@ -316,6 +321,8 @@ describe('guessYouLike', () => {
     prisma.playHistory.findMany.mockResolvedValue([])
     prisma.favorite.findMany.mockResolvedValue([])
     prisma.playlist.findMany.mockResolvedValue([])
+    prisma.songTag.findMany.mockResolvedValue([])
+    clearTagIndexCache()
   })
 
   /** 兜底池查询路由：白名单查询 vs 全库补足查询（其余调用一律视为测试错误） */
@@ -468,5 +475,224 @@ describe('guessYouLike', () => {
     const calls = prisma.musicInfo.findMany.mock.calls.length
     await guessYouLike('sparse-user', 8, { size: 15 })
     expect(prisma.musicInfo.findMany.mock.calls.length).toBe(calls)
+  })
+})
+
+describe('rankCandidates v3：专辑路与标签路', () => {
+  const emptyCtx = {
+    artistAffinity: new Map<string, number>(),
+    albumAffinity: new Map<string, number>(),
+    knownUids: new Set<string>(),
+    knownIdentities: new Set<string>(),
+    personalized: true,
+  }
+
+  it('只命中专辑的歌不再被 reason 过滤误杀，理由为专辑文案', () => {
+    const ctx = { ...emptyCtx, artistAffinity: new Map([['周杰伦', 5]]), albumAffinity: new Map([['范特西', 2]]) }
+    const cands = [
+      mi({ name: '专辑里的歌', singer: '陌生人', songmid: 'a', albumName: '范特西' }),
+      mi({ name: '无关的歌', singer: '陌生人', songmid: 'b' }),
+    ]
+    const ranked = rankCandidates(cands, ctx, 'u1')
+    expect(ranked.map(s => s.name)).toEqual(['专辑里的歌'])
+    expect(ranked[0].reason).toBe('因为你常听专辑《范特西》')
+  })
+
+  it('标签命中：无歌手/专辑匹配时按标签分排序并显示标签理由', () => {
+    const cands = [
+      mi({ name: '流行歌', singer: '甲', songmid: 'a' }),
+      mi({ name: '摇滚歌', singer: '乙', songmid: 'b' }),
+      mi({ name: '没命中', singer: '丙', songmid: 'c' }),
+    ]
+    const hints = new Map([
+      [songIdentity(cands[0]), { score: 6, reason: '因为你常听华语流行' }],
+      [songIdentity(cands[1]), { score: 1, reason: '因为你常听摇滚歌' }],
+    ])
+    const ranked = rankCandidates(cands, emptyCtx, 'u1', '2026-09-08', { tagHints: hints })
+    expect(ranked.map(s => s.name)).toEqual(['流行歌', '摇滚歌'])
+    expect(ranked[0].reason).toBe('因为你常听华语流行')
+    expect(ranked[1].reason).toBe('因为你常听摇滚歌')
+  })
+
+  it('同一标签理由在榜内最多 15 首，超出延后补尾而不是丢弃', () => {
+    const cands = Array.from({ length: 20 }, (_, i) =>
+      mi({ name: `流行${i}`, singer: `歌手${i}`, songmid: `t${i}` }),
+    )
+    const hints = new Map(
+      cands.map(c => [songIdentity(c), { score: 5, reason: '因为你常听流行歌' }] as const),
+    )
+    const ranked = rankCandidates(cands, emptyCtx, 'u1', '2026-09-08', { tagHints: hints })
+    expect(ranked).toHaveLength(20)
+    expect(ranked.every(s => s.reason === '因为你常听流行歌')).toBe(true)
+  })
+
+  it('榜尾补位按 2:1 混合歌手溢出与标签候选，标签路不被高产歌手压死', () => {
+    const artistSongs = Array.from({ length: 6 }, (_, i) =>
+      mi({ name: `甲${i}`, singer: '甲', songmid: `a${i}` }),
+    )
+    // 18 首同一标签理由：第一轮只能进 15 首（MAX_PER_TAG_REASON），其余 3 首进标签溢出队列
+    const tagSongs = Array.from({ length: 18 }, (_, i) =>
+      mi({ name: `标签${i}`, singer: `乙${i}`, songmid: `t${i}` }),
+    )
+    const ctx = { ...emptyCtx, artistAffinity: new Map([['甲', 20]]) }
+    const hints = new Map(
+      tagSongs.map(c => [songIdentity(c), { score: 2, reason: '因为你常听华语流行' }] as const),
+    )
+    const ranked = rankCandidates([...artistSongs, ...tagSongs], ctx, 'u1', '2026-09-08', { tagHints: hints })
+    expect(ranked).toHaveLength(24)
+    // 第一轮：甲的前两首 + 15 首标签候选（标签候选按分数排在歌手溢出之前）
+    expect(ranked.slice(0, 2).every(s => s.singer === '甲')).toBe(true)
+    expect(ranked.slice(2, 17).every(s => s.reason === '因为你常听华语流行')).toBe(true)
+    // 第二轮榜尾：2 首甲溢出 + 1 首标签溢出，交替补位
+    expect([ranked[17].singer, ranked[18].singer]).toEqual(['甲', '甲'])
+    expect(ranked[19].reason).toBe('因为你常听华语流行')
+    expect([ranked[20].singer, ranked[21].singer]).toEqual(['甲', '甲'])
+    expect(ranked[22].reason).toBe('因为你常听华语流行')
+    expect(ranked[23].reason).toBe('因为你常听华语流行')
+  })
+})
+
+describe('insertExplorations', () => {
+  const s = (n: string, over?: Partial<MusicInfo>) => ({
+    ...mi({ name: `歌${n}`, singer: `手${n}`, songmid: n, ...over }),
+    uid: `wy-${n}`,
+    reason: `因为你常听 手${n}`,
+  })
+  const exploreSong = (n: string, over?: Partial<MusicInfo>) => ({ ...s(n, over), reason: '为你探索新风格' })
+
+  it('每 10 首在第 5 位后插 1 首探索歌；重复 uid / 同曲跳过，原榜不丢', () => {
+    const ranked = Array.from({ length: 20 }, (_, i) => s(`r${i}`))
+    const explore = [
+      exploreSong('e1'),
+      exploreSong('e1'), // 重复 uid
+      exploreSong('r3copy', { name: '歌r3', singer: '手r3' }), // 与榜内 r3 同曲不同副本
+      exploreSong('e2'),
+    ]
+    const out = insertExplorations(ranked, explore)
+    expect(out).toHaveLength(22)
+    expect(out[5].uid).toBe('wy-e1')
+    expect(out[5].reason).toBe('为你探索新风格')
+    expect(out[16].uid).toBe('wy-e2')
+    // 原榜 20 首一首不少且相对顺序不变
+    expect(out.filter(x => x.reason !== '为你探索新风格').map(x => x.uid)).toEqual(ranked.map(x => x.uid))
+  })
+
+  it('探索池为空或榜短于 every 时不插', () => {
+    const ranked = Array.from({ length: 20 }, (_, i) => s(`r${i}`))
+    expect(insertExplorations(ranked, [])).toBe(ranked)
+    const short = ranked.slice(0, 9)
+    expect(insertExplorations(short, [s('e1')])).toBe(short)
+  })
+})
+
+describe('v3 曲风画像与标签召回', () => {
+  const tagJson = JSON.stringify({
+    genre: [['流行', 0.8], ['民谣', 0.2]],
+    language: '国语',
+    era: '2000s',
+    mood: [['抒情', 0.6]],
+  })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    prisma.musicInfo.findMany.mockResolvedValue([])
+    prisma.playHistory.findMany.mockResolvedValue([])
+    prisma.favorite.findMany.mockResolvedValue([])
+    prisma.playlist.findMany.mockResolvedValue([])
+    prisma.songTag.findMany.mockResolvedValue([])
+    clearTagIndexCache()
+  })
+
+  it('buildAffinityContext：已知歌的 SongTag 按信号分 × 置信度权重聚合出曲风画像', async () => {
+    const played = mi({ name: '晴天', singer: '周杰伦', songmid: 'h1' })
+    const playedIdentity = songIdentity(played)
+    prisma.playHistory.findMany.mockResolvedValue([
+      { id: 1, musicInfoId: 11, songmid: 'wy-h1', playCount: 3, playedAt: new Date() },
+    ])
+    prisma.musicInfo.findMany.mockResolvedValueOnce([
+      { id: 11, source: 'wy', songmid: 'h1', data: JSON.stringify(played) },
+    ])
+    prisma.songTag.findMany.mockResolvedValue([
+      { identity: playedIdentity, tagsJson: tagJson, confidence: 0.9 },
+    ])
+    const ctx = await buildAffinityContext('tag-profile-user', 11)
+    expect(ctx.tagProfile).toBeDefined()
+    expect(ctx.tagProfile!.genre.get('流行')).toBeCloseTo(0.8)
+    expect(ctx.tagProfile!.genre.get('民谣')).toBeCloseTo(0.2)
+    expect(ctx.tagProfile!.language.get('国语')).toBeCloseTo(1)
+    expect(ctx.tagProfile!.era.get('2000s')).toBeCloseTo(1)
+    expect(ctx.tagProfile!.mood.get('抒情')).toBeCloseTo(1)
+  })
+
+  it('标签低置信 / 兜底占位时不生成曲风画像', async () => {
+    const played = mi({ name: '冷门歌', singer: '某人', songmid: 'h1' })
+    const playedIdentity = songIdentity(played)
+    const unknownJson = JSON.stringify({
+      genre: [['其他', 1]], language: '其他', era: '未知', mood: [['平静', 0.5]],
+    })
+    prisma.playHistory.findMany.mockResolvedValue([
+      { id: 1, musicInfoId: 11, songmid: 'wy-h1', playCount: 3, playedAt: new Date() },
+    ])
+    prisma.musicInfo.findMany.mockResolvedValueOnce([
+      { id: 11, source: 'wy', songmid: 'h1', data: JSON.stringify(played) },
+    ])
+    prisma.songTag.findMany.mockResolvedValue([
+      { identity: playedIdentity, tagsJson: tagJson, confidence: 0.2 },
+    ])
+    const low = await buildAffinityContext('tag-low-user', 12)
+    expect(low.tagProfile).toBeUndefined()
+
+    prisma.songTag.findMany.mockResolvedValue([
+      { identity: playedIdentity, tagsJson: unknownJson, confidence: 0.9 },
+    ])
+    const unk = await buildAffinityContext('tag-unk-user', 13)
+    expect(unk.tagProfile).toBeUndefined()
+  })
+
+  it('guessYouLike：画像 + 标签召回端到端，给出组合理由「华语流行」', async () => {
+    const played = mi({ name: '晴天', singer: '周杰伦', songmid: 'h1' })
+    const cand = mi({ name: '新歌', singer: '某歌手', songmid: 't1' })
+    const playedIdentity = songIdentity(played)
+    const candIdentity = songIdentity(cand)
+    const tagRows = [
+      { identity: playedIdentity, tagsJson: tagJson, confidence: 0.9 },
+      { identity: candIdentity, tagsJson: tagJson, confidence: 0.9 },
+    ]
+
+    prisma.playHistory.findMany.mockResolvedValue([
+      { id: 1, musicInfoId: 11, songmid: 'wy-h1', playCount: 1, playedAt: new Date() },
+    ])
+    prisma.songTag.findMany.mockImplementation(async (args?: {
+      where?: { identity?: { in?: string[] }; status?: string }
+    }) => {
+      const ids = args?.where?.identity?.in
+      if (ids) return tagRows.filter(r => ids.includes(r.identity))
+      return tagRows
+    })
+    prisma.musicInfo.findMany.mockImplementation(async (args?: {
+      where?: {
+        id?: { in?: number[]; notIn?: number[] }
+        OR?: unknown[]
+        identity?: { in?: string[] }
+      }
+    }) => {
+      const w = args?.where
+      if (w?.id?.in) {
+        return [{ id: 11, source: 'wy', songmid: 'h1', data: JSON.stringify(played) }]
+      }
+      if (w?.OR) return [] // 歌手/专辑召回无候选，只靠标签路
+      if (w?.identity?.in) {
+        return w.identity.in.includes(candIdentity)
+          ? [{ source: 'wy', songmid: 't1', data: JSON.stringify(cand) }]
+          : []
+      }
+      return []
+    })
+
+    const r = await guessYouLike('tag-recall-user', 21, { size: 10 })
+    expect(r.personalized).toBe(true)
+    const hit = r.list.find(s => s.name === '新歌')
+    expect(hit).toBeDefined()
+    expect(hit!.reason).toBe('因为你常听华语流行')
   })
 })
