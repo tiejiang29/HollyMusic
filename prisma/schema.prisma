@@ -475,3 +475,23 @@ model AppRelease {
   @@unique([packageName, versionCode])
   @@index([packageName, versionCode])
 }
+
+/// 歌曲曲风标签（单曲级，按 identity 去重，同一首歌跨音源副本共享一条）。
+/// 存量由离线批量打标写入（SongTag 表结构即回写约定），新歌由后续增量 worker 补齐。
+/// tagsJson 规范格式：{"genre":[["流行",0.7]],"language":"国语","era":"2000s","mood":[["伤感",0.6]]}
+model SongTag {
+  identity        String   @id
+  tagsJson        String
+  source          String   @default("song")
+  confidence      Float
+  taxonomyVersion Int      @default(1)
+  model           String?
+  status          String   @default("ok")
+  attempts        Int      @default(0)
+  lastError       String?
+  taggedAt        DateTime
+  updatedAt       DateTime @updatedAt
+
+  @@index([status])
+  @@index([taggedAt])
+}
