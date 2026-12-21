@@ -514,7 +514,7 @@ describe('rankCandidates v3：专辑路与标签路', () => {
     expect(ranked[1].reason).toBe('因为你常听摇滚歌')
   })
 
-  it('同一标签理由在榜内最多 15 首，超出延后补尾而不是丢弃', () => {
+  it('同一标签理由在榜内最多 15 首，超出硬上限的部分丢弃', () => {
     const cands = Array.from({ length: 20 }, (_, i) =>
       mi({ name: `流行${i}`, singer: `歌手${i}`, songmid: `t${i}` }),
     )
@@ -522,15 +522,14 @@ describe('rankCandidates v3：专辑路与标签路', () => {
       cands.map(c => [songIdentity(c), { score: 5, reason: '因为你常听流行歌' }] as const),
     )
     const ranked = rankCandidates(cands, emptyCtx, 'u1', '2026-09-08', { tagHints: hints })
-    expect(ranked).toHaveLength(20)
+    expect(ranked).toHaveLength(15)
     expect(ranked.every(s => s.reason === '因为你常听流行歌')).toBe(true)
   })
 
-  it('榜尾补位按 2:1 混合歌手溢出与标签候选，标签路不被高产歌手压死', () => {
-    const artistSongs = Array.from({ length: 6 }, (_, i) =>
+  it('v3.1 统一排序：歌手溢出按衰减分与标签候选交错，不再倒挂；歌手整榜上限 6', () => {
+    const artistSongs = Array.from({ length: 8 }, (_, i) =>
       mi({ name: `甲${i}`, singer: '甲', songmid: `a${i}` }),
     )
-    // 18 首同一标签理由：第一轮只能进 15 首（MAX_PER_TAG_REASON），其余 3 首进标签溢出队列
     const tagSongs = Array.from({ length: 18 }, (_, i) =>
       mi({ name: `标签${i}`, singer: `乙${i}`, songmid: `t${i}` }),
     )
@@ -539,16 +538,72 @@ describe('rankCandidates v3：专辑路与标签路', () => {
       tagSongs.map(c => [songIdentity(c), { score: 2, reason: '因为你常听华语流行' }] as const),
     )
     const ranked = rankCandidates([...artistSongs, ...tagSongs], ctx, 'u1', '2026-09-08', { tagHints: hints })
-    expect(ranked).toHaveLength(24)
-    // 第一轮：甲的前两首 + 15 首标签候选（标签候选按分数排在歌手溢出之前）
+    // 歌手硬上限 6 首 + 标签理由硬上限 15 首 = 21 首
+    expect(ranked).toHaveLength(21)
+    expect(ranked.filter(s => s.singer === '甲')).toHaveLength(6)
+    expect(ranked.filter(s => s.reason === '因为你常听华语流行')).toHaveLength(15)
+    // 前 2 首是歌手核心区
     expect(ranked.slice(0, 2).every(s => s.singer === '甲')).toBe(true)
-    expect(ranked.slice(2, 17).every(s => s.reason === '因为你常听华语流行')).toBe(true)
-    // 第二轮榜尾：2 首甲溢出 + 1 首标签溢出，交替补位
-    expect([ranked[17].singer, ranked[18].singer]).toEqual(['甲', '甲'])
-    expect(ranked[19].reason).toBe('因为你常听华语流行')
-    expect([ranked[20].singer, ranked[21].singer]).toEqual(['甲', '甲'])
-    expect(ranked[22].reason).toBe('因为你常听华语流行')
-    expect(ranked[23].reason).toBe('因为你常听华语流行')
+    // 歌手溢出（有效分 ≈ raw×0.1）与标签候选（2~4 分）交错，而不是全部堆在榜尾
+    const overflowIdx = ranked
+      .map((s, i) => (s.singer === '甲' ? i : -1))
+      .filter(i => i >= 2)
+    expect(overflowIdx[0]).toBeLessThan(ranked.length - 1)
+    expect(ranked[ranked.length - 1].reason).toBe('因为你常听华语流行')
+  })
+
+  it('全局软配额：有其它候选时标签 ≤ 15% 榜位（30 首）、外部相似 ≤ 20%（40 首）；榜单未满时允许回填', () => {
+    // 260 首歌手候选（每人 1 首，避免歌手上限干扰）作填充，让榜能填满 200
+    const artistCands = Array.from({ length: 260 }, (_, i) =>
+      mi({ name: `歌手歌${i}`, singer: `歌手${i}`, songmid: `ar${i}` }),
+    )
+    const ctx = {
+      ...emptyCtx,
+      artistAffinity: new Map(artistCands.map((_, i) => [`歌手${i}`, 1] as const)),
+    }
+
+    // 60 首各自不同标签理由 + 260 歌手 → 榜 200 中标签配额 30 生效
+    const tagCands = Array.from({ length: 60 }, (_, i) =>
+      mi({ name: `标${i}`, singer: `手${i}`, songmid: `tg${i}` }),
+    )
+    const tagHints = new Map(
+      tagCands.map((c, i) => [songIdentity(c), { score: 3, reason: `因为你常听曲风${i}`, source: 'tag' as const }] as const),
+    )
+    const rankedTag = rankCandidates([...artistCands, ...tagCands], ctx, 'u1', '2026-09-08', { tagHints })
+    expect(rankedTag).toHaveLength(200)
+    expect(rankedTag.filter(s => s.reason.startsWith('因为你常听曲风'))).toHaveLength(30)
+
+    // 60 首各自不同外部理由 + 260 歌手 → 外部配额 40 生效
+    const extCands = Array.from({ length: 60 }, (_, i) =>
+      mi({ name: `外${i}`, singer: `手${i}`, songmid: `ex${i}` }),
+    )
+    const extHints = new Map(
+      extCands.map((c, i) => [
+        songIdentity(c),
+        { score: 3, reason: `因为你常听《种子${i}》`, source: 'external' as const },
+      ] as const),
+    )
+    const rankedExt = rankCandidates([...artistCands, ...extCands], ctx, 'u1', '2026-09-08', { tagHints: extHints })
+    expect(rankedExt).toHaveLength(200)
+    expect(rankedExt.filter(s => s.reason.startsWith('因为你常听《种子'))).toHaveLength(40)
+
+    // 没有其它候选时，配额外的标签候选回填，不浪费榜位（60 首全部保留）
+    expect(rankCandidates(tagCands, emptyCtx, 'u1', '2026-09-08', { tagHints })).toHaveLength(60)
+  })
+
+  it('外部相似理由：同一理由最多 8 首，理由文案按外部提示保留', () => {
+    const cands = Array.from({ length: 12 }, (_, i) =>
+      mi({ name: `相似${i}`, singer: `歌手${i}`, songmid: `s${i}` }),
+    )
+    const hints = new Map(
+      cands.map(c => [
+        songIdentity(c),
+        { score: 2.5, reason: '因为你常听《晴天》', source: 'external' as const },
+      ] as const),
+    )
+    const ranked = rankCandidates(cands, emptyCtx, 'u1', '2026-09-08', { tagHints: hints })
+    expect(ranked).toHaveLength(8)
+    expect(ranked.every(s => s.reason === '因为你常听《晴天》')).toBe(true)
   })
 })
 
@@ -689,10 +744,17 @@ describe('v3 曲风画像与标签召回', () => {
       return []
     })
 
-    const r = await guessYouLike('tag-recall-user', 21, { size: 10 })
+    const r = await guessYouLike('tag-recall-user', 21, { size: 10, externalSimilar: false })
     expect(r.personalized).toBe(true)
     const hit = r.list.find(s => s.name === '新歌')
     expect(hit).toBeDefined()
-    expect(hit!.reason).toBe('因为你常听华语流行')
+    // 命中 流行+国语+2000s+抒情：理由从真实命中的标签里加权确定性选一个
+    expect([
+      '因为你常听华语流行',
+      '因为你常听流行歌',
+      '因为你常听华语歌',
+      '因为你常听2000年代的歌',
+      '因为你常听抒情的歌',
+    ]).toContain(hit!.reason)
   })
 })

@@ -19,7 +19,19 @@
  *   - 多样性：每歌手/专辑最多 2 首、同一标签理由最多 MAX_PER_TAG_REASON 首，超出延后补尾
  *   - 无 SongTag 数据时自动退化回 v2 行为（歌手 + 专辑画像），不影响既有路径
  *
- * 排序：score = Σ(候选歌匹配到的歌手亲和度) + 专辑亲和加成 + 标签画像分 + jitter。
+ * v3.1 调优（离线评估诊断后的修正）：
+ *   - 第 4 路召回：外部相似（QQ 音乐 GetSimilarSongs 为主、网易云 simiSong 为补），
+ *     种子取画像 Top 歌曲，外部结果按 songIdentity 映射回本地曲库，理由「因为你常听《X》」
+ *   - 标签召回重做：去掉纯语种等宽泛维度，改为「曲风/年代/情绪」跨类别交集抽样（每对抽 160），
+ *     稀有标签（倒排 ≤8000）允许单标签抽样；候选按自身完整 SongTag 对画像打分，
+ *     要求至少命中两个维度（或单个稀有标签），按倒排稀有度加权
+ *   - 排序不再两轮补尾：按组内核心配额（歌手 2 / 专辑 2 / 标签理由 10 / 外部理由 8）给溢出项
+ *     乘衰减系数后与其余候选统一按有效分排序，避免「标签候选排在 20+ 分的歌手溢出歌之前」的倒挂
+ *   - 全局软配额：标签理由 ≤ 15% 榜位、外部相似 ≤ 20% 榜位（榜单未满时允许回填）；歌手整榜 ≤ 6 首、专辑 ≤ 4 首、
+ *     同一标签理由 ≤ 15 首、同一外部理由 ≤ 8 首
+ *   - 无 SongTag 数据时自动退化回 v2 行为（歌手 + 专辑画像），不触发标签/外部召回
+ *
+ * 排序：score = Σ(候选歌匹配到的歌手亲和度) + 专辑亲和加成 + 标签画像分 + 外部相似分 + jitter。
  * jitter 用 mulberry32 PRNG，种子 = hash(username + 当天日期)：
  * 同一用户同一天结果稳定（"每日"语义），第二天自动换血。
  * 分页从完整榜切片。
@@ -50,6 +62,12 @@ import {
   type TagProfile,
   type TaggedSignal,
 } from '@/lib/services/song-tag'
+import {
+  EXT_SIM_MAX_PER_REASON,
+  EXT_SIM_MAX_SEEDS,
+  recallExternalSimilar,
+  selectExternalSeeds,
+} from '@/lib/services/external-similar'
 import type { MusicInfo, Song } from '@/lib/types/music'
 
 // 同曲归并工具位于 lib/song-identity.ts，此处再导出维持既有引用路径
@@ -74,26 +92,51 @@ const MAX_CANDIDATES = 300
 const MAX_RANKED = 200
 /** 冷启动兜底池目标规模：白名单不足时从全库补齐，支撑整日翻页不重叠 */
 const FALLBACK_POOL_TARGET = 100
-/** 歌手多样性：同一歌手在榜内最多出现次数 */
+/** 歌手多样性：核心区同一歌手最多出现次数（溢出部分按衰减系数参与统一排序） */
 const MAX_PER_ARTIST = 2
+/** 歌手整榜硬上限：溢出衰减后仍最多出现次数 */
+const MAX_PER_ARTIST_TOTAL = 6
+/** 专辑：核心区最多 2 首，整榜最多 4 首 */
+const MAX_PER_ALBUM = 2
+const MAX_PER_ALBUM_TOTAL = 4
+/** 歌手溢出衰减系数：20 分的歌手第 3 首有效分 ≈ 2，与标签/外部候选交错 */
+const ARTIST_OVERFLOW_DECAY = 0.1
+/** 非歌手组（专辑/标签/外部）溢出衰减系数 */
+const OTHER_OVERFLOW_DECAY = 0.5
 /** jitter 幅度：只够打乱同分段位，不影响大局 */
 const JITTER_SCALE = 2
 
 // ---- v3 标签画像 / 标签召回 / 探索位 ----
-/** 标签召回：每个画像标签从倒排里抽取的候选 identity 数 */
-const TAG_PER_TAG = 60
+/** 标签召回：每个「曲风/年代/情绪」组合交集抽取的候选 identity 数 */
+const TAG_PER_PAIR = 160
+/** 标签召回：稀有标签（倒排规模 ≤ 此值）允许单标签抽样 */
+const TAG_RARE_MAX_LIST = 8000
+/** 标签召回：每个稀有标签抽取的候选 identity 数 */
+const TAG_RARE_PER_TAG = 60
+/** 标签召回：参与抽样的 identity 上限（避免标签很偏时一次查太多） */
+const TAG_SAMPLED_MAX = 600
 /** 标签召回：合并打分后最多保留的候选数 */
 const TAG_CANDIDATES_MAX = 300
 /** 标签分与歌手亲和度同量级：画像 share 之和 × 该系数 */
 const TAG_WEIGHT_SCALE = 2.5
-/** 各类标签在标签分中的相对权重（曲风 > 语种 > 年代 > 情绪） */
-const TAG_KIND_BOOST: Record<TagKind, number> = { genre: 1, language: 0.9, era: 0.6, mood: 0.5 }
-/** 参与召回的画像标签：每类取前 N 个 */
-const TAG_RECALL_TOP: Record<TagKind, number> = { genre: 3, language: 2, era: 2, mood: 3 }
+/** 各类标签在标签分中的相对权重（曲风 > 情绪 > 年代 > 语种；语种只参与打分/理由，不单独召回） */
+const TAG_KIND_BOOST: Record<TagKind, number> = { genre: 1, language: 0.4, era: 0.7, mood: 0.8 }
+/** 参与召回的画像标签：每类取前 N 个（语种不参与召回，避免"华语歌"这种覆盖全库的宽泛标签） */
+const TAG_RECALL_TOP: Record<TagKind, number> = { genre: 2, language: 0, era: 2, mood: 2 }
 /** 参与召回的画像标签：最低 share 阈值（太弱的标签不召回，避免噪声） */
-const TAG_RECALL_MIN_SHARE: Record<TagKind, number> = { genre: 0.12, language: 0.15, era: 0.15, mood: 0.12 }
-/** 同一标签理由在榜内最多出现次数（避免"流行歌"刷屏） */
+const TAG_RECALL_MIN_SHARE: Record<TagKind, number> = { genre: 0.15, language: 1, era: 0.15, mood: 0.12 }
+/** 倒排稀有度基准：tagSpecificity = min(1, (基准/倒排规模)^0.35)，越窄的标签分越高 */
+const TAG_RARITY_REF = 3000
+/** 只命中单一维度时要求的稀有度门槛（≈ 倒排 ≤ 8000 的标签才够格） */
+const TAG_SINGLE_MIN_SPEC = 0.7
+/** 同一标签理由在榜内核心区/整榜上限 */
+const MAX_PER_TAG_CORE = 10
 const MAX_PER_TAG_REASON = 15
+/** 外部相似理由在榜内上限 */
+const MAX_PER_EXT_REASON = EXT_SIM_MAX_PER_REASON
+/** 全局配额（软配额）：标签理由 ≤ 15% 榜位、外部相似 ≤ 20% 榜位；榜单没被其它路填满时允许回填 */
+const TAG_QUOTA_RATIO = 0.15
+const EXT_QUOTA_RATIO = 0.2
 /** 探索位：每 EXPLORE_EVERY 首插入 1 首画像之外的歌 */
 const EXPLORE_EVERY = 10
 /** 探索位：每轮最多插入的探索歌数量（= 探索池大小） */
@@ -162,12 +205,32 @@ export interface AffinityContext {
   personalized: boolean
   /** 曲风画像（来自 SongTag；无标签数据时缺省，退化为 v2 歌手/专辑画像） */
   tagProfile?: TagProfile
+  /** 画像 Top 歌曲（按信号分降序，外部相似召回的种子来源） */
+  topSongs?: Array<{ mi: MusicInfo; score: number }>
 }
 
-/** 标签召回命中的候选提示（identity → 标签分 + 推荐理由） */
+/** 召回提示（identity → 附加分 + 推荐理由）：标签画像路 / 外部相似路共用 */
 export interface TagHint {
   score: number
   reason: string
+  /** tag = 标签画像；external = 外部相似（缺省按 tag 处理，兼容旧调用方） */
+  source?: 'tag' | 'external'
+}
+
+type GroupType = 'artist' | 'album' | 'tag' | 'external'
+
+/** 各组核心区配额（组内前 N 首保留原分）与整榜硬上限 */
+const GROUP_CORE_LIMIT: Record<GroupType, number> = {
+  artist: MAX_PER_ARTIST,
+  album: MAX_PER_ALBUM,
+  tag: MAX_PER_TAG_CORE,
+  external: MAX_PER_EXT_REASON,
+}
+const GROUP_HARD_LIMIT: Record<GroupType, number> = {
+  artist: MAX_PER_ARTIST_TOTAL,
+  album: MAX_PER_ALBUM_TOTAL,
+  tag: MAX_PER_TAG_REASON,
+  external: MAX_PER_EXT_REASON,
 }
 
 /** 排序候选：返回带 reason 的完整榜（已做多样性约束与剔除） */
@@ -201,65 +264,84 @@ export function rankCandidates(
       const albumBonus = mi.albumName ? (ctx.albumAffinity.get(mi.albumName) ?? 0) : 0
       const identity = songIdentity(mi)
       const hint = identity !== '|' ? opts?.tagHints?.get(identity) : undefined
-      const tagScore = hint?.score ?? 0
-      const score = artistSum + albumBonus + tagScore + rand() * JITTER_SCALE
-      // 理由按来源区分：歌手命中优先（保持既有行为），其次专辑，最后标签画像
+      const hintScore = hint?.score ?? 0
+      const rawScore = artistSum + albumBonus + hintScore + rand() * JITTER_SCALE
+      // 理由按来源区分：歌手命中优先（保持既有行为），其次专辑，最后标签/外部相似
       let reason = ''
       let groupKey = ''
-      let groupLimit = MAX_PER_ARTIST
+      let groupType: GroupType = 'tag'
       if (bestArtist) {
         reason = `因为你常听 ${bestArtist}`
         groupKey = `artist:${bestArtist}`
+        groupType = 'artist'
       } else if (albumBonus > 0 && mi.albumName) {
         reason = `因为你常听专辑《${mi.albumName}》`
         groupKey = `album:${mi.albumName}`
+        groupType = 'album'
       } else if (hint) {
         reason = hint.reason
-        groupKey = `tag:${hint.reason}`
-        groupLimit = MAX_PER_TAG_REASON
+        groupType = hint.source === 'external' ? 'external' : 'tag'
+        groupKey = `${groupType}:${hint.reason}`
       }
-      return { mi, uid, score, reason, groupKey, groupLimit }
+      return { mi, uid, rawScore, reason, groupKey, groupType }
     })
     .filter(item => !known.has(item.uid) && !knownSongs.has(songIdentity(item.mi)) && item.reason)
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => b.rawScore - a.rawScore)
 
   // 同一首歌多副本（跨音源 / 同音源多版本）只保留一份；没封面的副本让位给有封面的
-  const unique = dedupeByIdentity(scored, s => s.mi).sort((a, b) => b.score - a.score)
+  const unique = dedupeByIdentity(scored, s => s.mi).sort((a, b) => b.rawScore - a.rawScore)
 
-  // 多样性：歌手/专辑每个最多 MAX_PER_ARTIST 首、同一标签理由最多 MAX_PER_TAG_REASON 首；
-  // 被上限卡掉的歌进 deferred，第二轮按分数序补在榜尾——
-  // 避免画像里歌手太少时整个榜单被截断到只剩寥寥几首
-  const perGroup = new Map<string, number>()
+  // v3.1 统一排序：组内前 core 首保留原分，溢出项乘衰减系数后与其余候选一起按有效分排序。
+  // 不再有「第一轮填满标签候选、歌手溢出全部丢到榜尾」的分数倒挂：高产歌手的第 3 首
+  // 有效分（如 26×0.1≈2.6）会与标签/外部候选（约 1~3 分）自然交错。
+  const groupSeen = new Map<string, number>()
+  const withEff = unique.map(item => {
+    const idx = groupSeen.get(item.groupKey) ?? 0
+    groupSeen.set(item.groupKey, idx + 1)
+    const core = GROUP_CORE_LIMIT[item.groupType]
+    const decay = item.groupType === 'artist' ? ARTIST_OVERFLOW_DECAY : OTHER_OVERFLOW_DECAY
+    const effScore = idx < core ? item.rawScore : item.rawScore * decay
+    return { ...item, effScore }
+  })
+  withEff.sort(
+    (a, b) =>
+      b.effScore - a.effScore ||
+      b.rawScore - a.rawScore ||
+      (a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0),
+  )
+
+  const tagQuota = Math.floor(MAX_RANKED * TAG_QUOTA_RATIO)
+  const extQuota = Math.floor(MAX_RANKED * EXT_QUOTA_RATIO)
+  const groupCount = new Map<string, number>()
+  let tagCount = 0
+  let extCount = 0
   const ranked: Array<Song & { reason: string }> = []
-  const deferred: typeof unique = []
-  for (const item of unique) {
+  const quotaSkipped: typeof withEff = []
+  for (const item of withEff) {
     if (ranked.length >= MAX_RANKED) break
-    const n = (perGroup.get(item.groupKey) ?? 0) + 1
-    if (n > item.groupLimit) {
-      deferred.push(item)
+    if ((groupCount.get(item.groupKey) ?? 0) >= GROUP_HARD_LIMIT[item.groupType]) continue
+    if (item.groupType === 'tag' && tagCount >= tagQuota) {
+      quotaSkipped.push(item)
       continue
     }
-    perGroup.set(item.groupKey, n)
+    if (item.groupType === 'external' && extCount >= extQuota) {
+      quotaSkipped.push(item)
+      continue
+    }
+    groupCount.set(item.groupKey, (groupCount.get(item.groupKey) ?? 0) + 1)
+    if (item.groupType === 'tag') tagCount++
+    if (item.groupType === 'external') extCount++
     ranked.push({ ...item.mi, uid: item.uid, reason: item.reason })
   }
-  // 第二轮榜尾补位：把「歌手/专辑溢出」与「标签画像候选」按 2:1 混合——
-  // 标签分（~2）远低于高产歌手亲和度（可达 20+），不混合的话标签路会被溢出歌彻底压住，
-  // 永远进不了榜单。混合后前 30 首仍以歌手为主，翻页开始出现其他歌手的同曲风歌。
-  const deferredOther: typeof unique = []
-  const deferredTag: typeof unique = []
-  for (const item of deferred) {
-    if (item.groupKey.startsWith('tag:')) deferredTag.push(item)
-    else deferredOther.push(item)
-  }
-  let oi = 0
-  let ti = 0
-  while (ranked.length < MAX_RANKED && (oi < deferredOther.length || ti < deferredTag.length)) {
-    for (let k = 0; k < 2 && oi < deferredOther.length && ranked.length < MAX_RANKED; k++) {
-      const item = deferredOther[oi++]
-      ranked.push({ ...item.mi, uid: item.uid, reason: item.reason })
-    }
-    if (ti < deferredTag.length && ranked.length < MAX_RANKED) {
-      const item = deferredTag[ti++]
+  // 软配额回填：榜单未被其它路填满时（画像稀疏用户），把因全局配额跳过的标签/外部候选按有效分补回来，
+  // 避免把榜位留给「为你随机推荐」占位；硬上限（同理由 ≤15/8、同歌手 ≤6）仍然生效。
+  if (ranked.length < MAX_RANKED && quotaSkipped.length > 0) {
+    for (const item of quotaSkipped) {
+      if (ranked.length >= MAX_RANKED) break
+      if ((groupCount.get(item.groupKey) ?? 0) >= GROUP_HARD_LIMIT[item.groupType]) continue
+      groupCount.set(item.groupKey, (groupCount.get(item.groupKey) ?? 0) + 1)
+      if (item.groupType === 'tag') tagCount++
+      if (item.groupType === 'external') extCount++
       ranked.push({ ...item.mi, uid: item.uid, reason: item.reason })
     }
   }
@@ -402,7 +484,18 @@ export async function buildAffinityContext(username: string, userId: number): Pr
     }
   }
 
-  return { artistAffinity, albumAffinity, knownUids, knownIdentities, personalized, tagProfile }
+  // 6) 外部相似种子：画像信号最强的若干首（多取一些供按歌手去重挑选）
+  const topSongs = [...songSignals.values()]
+    .filter(s => s.mi.name && s.mi.singer)
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        (songIdentity(a.mi) < songIdentity(b.mi) ? -1 : songIdentity(a.mi) > songIdentity(b.mi) ? 1 : 0),
+    )
+    .slice(0, 24)
+    .map(s => ({ mi: s.mi, score: s.score }))
+
+  return { artistAffinity, albumAffinity, knownUids, knownIdentities, personalized, tagProfile, topSongs }
 }
 
 /** 召回候选：Top 歌手的库内歌 + 亲和专辑的歌，去重后截断 */
@@ -459,9 +552,39 @@ function sampleIndices(n: number, k: number, rand: () => number): number[] {
 }
 
 /**
- * 标签画像召回：取画像 Top 标签 → 倒排索引按当日种子抽样候选 identity →
- * 按命中标签 share 打分 → 查库内歌曲。返回候选列表与 identity → 标签分/理由 的提示表。
- * 无标签数据 / 画像为空时返回空，调用方退化为歌手/专辑召回。
+ * 标签候选理由：从候选命中的标签里按分加权、按 identity 确定性选一个。
+ * 不这样做的话，命中「流行+国语」的候选会全部塌缩成「华语流行」一个理由，
+ * 很快撞上「同一理由 ≤15 首」的硬上限，导致标签路只能进 15~30 首。
+ * 组合文案（如「华语流行」）与各单标签文案（「流行歌」「2000年代的歌」「伤感的歌」）都真实成立，
+ * 加权随机只是让榜内理由分布更均衡；同一首歌每天理由不变（种子只含 identity）。
+ */
+export function pickTagReason(identity: string, hits: TagHit[], profile: TagProfile): string {
+  const options = new Map<string, number>()
+  const add = (reason: string, weight: number): void => {
+    if (!reason || weight <= 0) return
+    options.set(reason, (options.get(reason) ?? 0) + weight)
+  }
+  const totalHit = hits.reduce((acc, h) => acc + h.score, 0)
+  if (hits.length > 1) add(describeTagReason(hits, profile), totalHit)
+  for (const h of hits) add(describeTagReason([h], profile), h.score)
+  const list = [...options.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+  if (list.length === 0) return '因为你常听这类歌'
+  const total = list.reduce((acc, [, w]) => acc + w, 0)
+  let r = (hashSeed(`tag-reason:${identity}`) / 4294967296) * total
+  for (const [reason, w] of list) {
+    r -= w
+    if (r < 0) return reason
+  }
+  return list[0][0]
+}
+
+/**
+ * 标签画像召回（v3.1）：只取「曲风/年代/情绪」作为召回维度（语种覆盖太宽泛，不单独召回）：
+ *   1. 画像标签两两组合（曲风×年代 / 曲风×情绪 / 年代×情绪），对倒排列表求交集后按当日种子抽样
+ *   2. 稀有标签（倒排规模 ≤ TAG_RARE_MAX_LIST）额外允许单标签抽样，照顾小众口味
+ *   3. 对抽样候选加载完整 SongTag，与画像逐类匹配打分（share × 类别权重 × 稀有度），
+ *      要求至少命中两个维度（或单个稀有标签），避免「只因为听过流行歌」的随机宽泛召回
+ * 返回候选列表与 identity → 标签分/理由 的提示表；无标签数据/画像为空时返回空。
  */
 export async function recallTagCandidates(
   ctx: AffinityContext,
@@ -478,46 +601,102 @@ export async function recallTagCandidates(
   const index = await getTagIndex()
   if (index.byTag.size === 0) return empty
 
-  // 1) 选画像标签（每类取 Top N 且 share 达阈值）
+  // 1) 选画像标签（每类取 Top N 且 share 达阈值；语种不参与召回）
+  const pickedByKind: Record<'genre' | 'era' | 'mood', Array<{ tag: string; share: number }>> = {
+    genre: topTagShares(profile.genre, TAG_RECALL_TOP.genre, TAG_RECALL_MIN_SHARE.genre),
+    era: topTagShares(profile.era, TAG_RECALL_TOP.era, TAG_RECALL_MIN_SHARE.era),
+    mood: topTagShares(profile.mood, TAG_RECALL_TOP.mood, TAG_RECALL_MIN_SHARE.mood),
+  }
   const picked: Array<{ kind: TagKind; tag: string; share: number }> = []
-  for (const kind of ['genre', 'language', 'era', 'mood'] as TagKind[]) {
-    for (const { tag, share } of topTagShares(profile[kind], TAG_RECALL_TOP[kind], TAG_RECALL_MIN_SHARE[kind])) {
-      picked.push({ kind, tag, share })
-    }
+  for (const kind of ['genre', 'era', 'mood'] as const) {
+    for (const x of pickedByKind[kind]) picked.push({ kind, tag: x.tag, share: x.share })
   }
   if (picked.length === 0) return empty
 
-  // 2) 每路标签从倒排数组随机抽样（种子含 username/date/tag，当天稳定、次日换血）
-  const hitMap = new Map<string, TagHit[]>()
-  for (const p of picked) {
-    const list = index.byTag.get(`${p.kind}:${p.tag}`)
-    if (!list || list.length === 0) continue
-    const rand = mulberry32(hashSeed(`tag-recall:${username}:${date}:${p.kind}:${p.tag}`))
-    const take = Math.min(list.length, TAG_PER_TAG * 2)
+  // 2) 抽样：跨类别交集优先，稀有标签可单抽
+  const sampled = new Set<string>()
+  const addSample = (list: string[], take: number, seedKey: string): void => {
+    if (list.length === 0 || sampled.size >= TAG_SAMPLED_MAX) return
+    const rand = mulberry32(hashSeed(seedKey))
+    const want = Math.min(list.length, take * 2)
     let added = 0
-    for (const idx of sampleIndices(list.length, take, rand)) {
-      if (added >= TAG_PER_TAG) break
+    for (const idx of sampleIndices(list.length, want, rand)) {
+      if (sampled.size >= TAG_SAMPLED_MAX) break
       const identity = list[idx]
-      if (ctx.knownIdentities.has(identity)) continue
-      const hit: TagHit = { kind: p.kind, tag: p.tag, score: p.share * TAG_KIND_BOOST[p.kind] }
-      const hits = hitMap.get(identity)
-      if (hits) hits.push(hit)
-      else hitMap.set(identity, [hit])
-      added++
+      if (ctx.knownIdentities.has(identity) || sampled.has(identity)) continue
+      sampled.add(identity)
+      if (++added >= take) break
     }
   }
-  if (hitMap.size === 0) return empty
-
-  // 3) 打分：每类标签只取命中最强的一个，避免同类别多标签叠加虚高
-  const scored = [...hitMap.entries()].map(([identity, hits]) => {
-    const bestByKind = new Map<TagKind, number>()
-    for (const h of hits) {
-      if (h.score > (bestByKind.get(h.kind) ?? 0)) bestByKind.set(h.kind, h.score)
+  const g = pickedByKind.genre
+  const e = pickedByKind.era
+  const m = pickedByKind.mood
+  const pairs: Array<[{ kind: TagKind; tag: string }, { kind: TagKind; tag: string }]> = []
+  if (g[0] && e[0]) pairs.push([{ kind: 'genre', tag: g[0].tag }, { kind: 'era', tag: e[0].tag }])
+  if (g[0] && m[0]) pairs.push([{ kind: 'genre', tag: g[0].tag }, { kind: 'mood', tag: m[0].tag }])
+  if (g[0] && m[1]) pairs.push([{ kind: 'genre', tag: g[0].tag }, { kind: 'mood', tag: m[1].tag }])
+  if (e[0] && m[0]) pairs.push([{ kind: 'era', tag: e[0].tag }, { kind: 'mood', tag: m[0].tag }])
+  for (const [a, b] of pairs) {
+    const la = index.byTag.get(`${a.kind}:${a.tag}`)
+    const lb = index.byTag.get(`${b.kind}:${b.tag}`)
+    if (!la || !lb) continue
+    const [small, large] = la.length <= lb.length ? [la, lb] : [lb, la]
+    const largeSet = new Set(large)
+    const inter: string[] = []
+    for (const identity of small) {
+      if (largeSet.has(identity)) inter.push(identity)
     }
-    let sum = 0
-    for (const v of bestByKind.values()) sum += v
-    return { identity, hits, score: TAG_WEIGHT_SCALE * sum }
-  })
+    addSample(
+      inter,
+      TAG_PER_PAIR,
+      `tag-pair:${username}:${date}:${a.kind}:${a.tag}:${b.kind}:${b.tag}`,
+    )
+  }
+  for (const p of picked) {
+    const list = index.byTag.get(`${p.kind}:${p.tag}`)
+    if (!list || list.length === 0 || list.length > TAG_RARE_MAX_LIST) continue
+    addSample(list, TAG_RARE_PER_TAG, `tag-rare:${username}:${date}:${p.kind}:${p.tag}`)
+  }
+  if (sampled.size === 0) return empty
+
+  // 3) 加载抽样候选的完整标签，按画像逐类打分
+  const specCache = new Map<string, number>()
+  const specificity = (kind: TagKind, tag: string): number => {
+    const key = `${kind}:${tag}`
+    let v = specCache.get(key)
+    if (v === undefined) {
+      const len = index.byTag.get(key)?.length ?? 0
+      v = len > 0 ? Math.min(1, Math.pow(TAG_RARITY_REF / len, 0.35)) : 0
+      specCache.set(key, v)
+    }
+    return v
+  }
+  const tagRows = await loadSongTags([...sampled])
+  const scored: Array<{ identity: string; score: number; hits: TagHit[] }> = []
+  for (const [identity, row] of tagRows) {
+    const tag = row.tag
+    if (tag.unknown) continue
+    const kindBest = new Map<TagKind, TagHit>()
+    const consider = (kind: TagKind, name: string, weight: number): void => {
+      if (!name || name === '其他' || name === '未知') return
+      const share = profile[kind].get(name)
+      if (!share || share <= 0) return
+      const value = share * TAG_KIND_BOOST[kind] * specificity(kind, name) * weight
+      const cur = kindBest.get(kind)
+      if (!cur || value > cur.score) kindBest.set(kind, { kind, tag: name, score: value })
+    }
+    for (const gg of tag.genre) consider('genre', gg.tag, gg.weight)
+    consider('language', tag.language, 1)
+    consider('era', tag.era, 1)
+    for (const mm of tag.mood) consider('mood', mm.tag, mm.weight)
+    const hits = [...kindBest.values()]
+    if (hits.length === 0) continue
+    // 区分度门槛：至少命中两个维度；只命中一个维度时要求该标签本身足够稀有
+    if (hits.length < 2 && specificity(hits[0].kind, hits[0].tag) < TAG_SINGLE_MIN_SPEC) continue
+    const sum = hits.reduce((acc, h) => acc + h.score, 0)
+    scored.push({ identity, score: TAG_WEIGHT_SCALE * sum, hits })
+  }
+  if (scored.length === 0) return empty
   scored.sort((a, b) => b.score - a.score || (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0))
   const top = scored.slice(0, TAG_CANDIDATES_MAX)
 
@@ -543,7 +722,11 @@ export async function recallTagCandidates(
   // 5) 提示表：identity → 标签分 + 理由文案（理由只用聚合后的宽泛类别）
   const hints = new Map<string, TagHint>()
   for (const s of top) {
-    hints.set(s.identity, { score: s.score, reason: describeTagReason(s.hits, profile) })
+    hints.set(s.identity, {
+      score: s.score,
+      reason: pickTagReason(s.identity, s.hits, profile),
+      source: 'tag',
+    })
   }
   return { candidates, hints }
 }
@@ -742,7 +925,7 @@ export interface GuessResult {
 export async function guessYouLike(
   username: string,
   userId: number,
-  opts?: { size?: number; page?: number; includePlayed?: boolean },
+  opts?: { size?: number; page?: number; includePlayed?: boolean; externalSimilar?: boolean },
 ): Promise<GuessResult> {
   const size = Math.max(1, Math.min(Math.floor(opts?.size ?? 30), 100))
   const page = Math.max(1, Math.min(Math.floor(opts?.page ?? 1), 10))
@@ -757,16 +940,42 @@ export async function guessYouLike(
     const allowedSources = getSearchSources()
     const ctx = await buildAffinityContext(username, userId)
     if (ctx.personalized) {
-      // 多路召回：歌手/专辑路 + 标签画像路（无标签数据时标签路为空）
+      // 多路召回：歌手/专辑路 + 标签画像路 + 外部相似路（无标签数据时标签/外部路为空）
       const baseCandidates = await recallCandidates(ctx, allowedSources)
       const tagRecall = await recallTagCandidates(ctx, allowedSources, username, date)
-      const candidates = baseCandidates.concat(tagRecall.candidates)
+      const hints = new Map<string, TagHint>(tagRecall.hints)
+      let extCandidates: MusicInfo[] = []
+      if (opts?.externalSimilar !== false && ctx.tagProfile && (ctx.topSongs?.length ?? 0) > 0) {
+        const seeds = selectExternalSeeds(ctx.topSongs!, EXT_SIM_MAX_SEEDS)
+        const ext = await recallExternalSimilar(seeds, allowedSources, {
+          knownIdentities: ctx.knownIdentities,
+        })
+        extCandidates = ext.candidates
+        for (const [id, h] of ext.hints) {
+          const cur = hints.get(id)
+          if (!cur) {
+            hints.set(id, { score: h.score, reason: h.reason, source: 'external' })
+            continue
+          }
+          // 同一首歌同时被标签路与外部路召回：分数相加，理由取分高者
+          const extWins = h.score >= cur.score
+          hints.set(id, {
+            score: cur.score + h.score,
+            reason: extWins ? h.reason : cur.reason,
+            source: extWins ? 'external' : (cur.source ?? 'tag'),
+          })
+        }
+        logger.info(
+          `[guess] ${username} 外部相似: 种子 ${ext.stats.seeds}（QQ ${ext.stats.qqSeeds} / 网易云 ${ext.stats.wySeeds}）→ 本地候选 ${ext.stats.candidates}`,
+        )
+      }
+      const candidates = baseCandidates.concat(tagRecall.candidates, extCandidates)
       ranked = rankCandidates(candidates, ctx, username, date, {
         includePlayed: opts?.includePlayed,
-        tagHints: tagRecall.hints,
+        tagHints: hints,
       })
       logger.info(
-        `[guess] ${username} 画像就绪: 候选 ${candidates.length}（标签 ${tagRecall.candidates.length}）→ 榜单 ${ranked.length}`,
+        `[guess] ${username} 画像就绪: 候选 ${candidates.length}（标签 ${tagRecall.candidates.length} / 外部 ${extCandidates.length}）→ 榜单 ${ranked.length}`,
       )
       // 画像太窄时榜单可能远短于请求的 size（召回少 + 已知歌剔除 + 跨源去重），
       // 用兜底池补足到 size——补足发生在写当日缓存前，当日稳定与翻页语义不受影响
