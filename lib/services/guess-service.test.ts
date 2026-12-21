@@ -591,6 +591,32 @@ describe('rankCandidates v3：专辑路与标签路', () => {
     expect(rankCandidates(tagCands, emptyCtx, 'u1', '2026-09-08', { tagHints })).toHaveLength(60)
   })
 
+  it('曲风多样性：标签候选按主曲风限流（同一曲风 ≤ 标签配额的 50%），次要曲风补位', () => {
+    // 260 首歌手候选把榜填满，避免软回填干扰配额断言
+    const artistCands = Array.from({ length: 260 }, (_, i) =>
+      mi({ name: `歌手歌${i}`, singer: `歌手${i}`, songmid: `ar${i}` }),
+    )
+    const ctx = {
+      ...emptyCtx,
+      artistAffinity: new Map(artistCands.map((_, i) => [`歌手${i}`, 1] as const)),
+    }
+    const popCands = Array.from({ length: 20 }, (_, i) =>
+      mi({ name: `流行${i}`, singer: `甲${i}`, songmid: `pg${i}` }),
+    )
+    const rockCands = Array.from({ length: 20 }, (_, i) =>
+      mi({ name: `摇滚${i}`, singer: `乙${i}`, songmid: `rg${i}` }),
+    )
+    const hints = new Map([
+      ...popCands.map((c, i) => [songIdentity(c), { score: 3, reason: `因为你常听流行歌${i}`, source: 'tag' as const, genre: '流行' }] as const),
+      ...rockCands.map((c, i) => [songIdentity(c), { score: 2, reason: `因为你常听摇滚歌${i}`, source: 'tag' as const, genre: '摇滚' }] as const),
+    ])
+    const ranked = rankCandidates([...artistCands, ...popCands, ...rockCands], ctx, 'u1', '2026-09-08', { tagHints: hints })
+    expect(ranked).toHaveLength(200)
+    // 标签配额 30，单曲风上限 15：流行只进 15 首，剩下 15 首由摇滚补位
+    expect(ranked.filter(s => s.reason.startsWith('因为你常听流行歌'))).toHaveLength(15)
+    expect(ranked.filter(s => s.reason.startsWith('因为你常听摇滚歌'))).toHaveLength(15)
+  })
+
   it('外部相似理由：同一理由最多 8 首，理由文案按外部提示保留', () => {
     const cands = Array.from({ length: 12 }, (_, i) =>
       mi({ name: `相似${i}`, singer: `歌手${i}`, songmid: `s${i}` }),

@@ -29,6 +29,14 @@
  *     乘衰减系数后与其余候选统一按有效分排序，避免「标签候选排在 20+ 分的歌手溢出歌之前」的倒挂
  *   - 全局软配额：标签理由 ≤ 15% 榜位、外部相似 ≤ 20% 榜位（榜单未满时允许回填）；歌手整榜 ≤ 6 首、专辑 ≤ 4 首、
  *     同一标签理由 ≤ 15 首、同一外部理由 ≤ 8 首
+ *
+ * v3.2 标签路降权 + 曲风多样性：
+ *   - 标签分整体降权：TAG_WEIGHT_SCALE 2.5 → 1.5，标签候选不再压过中低亲和度歌手候选
+ *   - 标签召回纳入次要曲风：曲风召回阈值 0.15 → 0.02、取前 4；稀有标签单抽上限 8000 → 10000；
+ *     次要曲风与首要年代/情绪交集每对抽 50，先于首要曲风抽样保证预算；候选按主曲风各保留 ≤120 首；
+ *     候选必须命中画像曲风（只靠年代/情绪/语种匹配的不算画像召回）
+ *   - 排序侧曲风配额：标签路同一主曲风最多占标签配额的 50%（流行 ≤15/30），软约束——榜单未满时
+ *     第一轮回填只补不触发曲风配额的候选，第二轮才放宽
  *   - 无 SongTag 数据时自动退化回 v2 行为（歌手 + 专辑画像），不触发标签/外部召回
  *
  * 排序：score = Σ(候选歌匹配到的歌手亲和度) + 专辑亲和加成 + 标签画像分 + 外部相似分 + jitter。
@@ -107,24 +115,28 @@ const OTHER_OVERFLOW_DECAY = 0.5
 const JITTER_SCALE = 2
 
 // ---- v3 标签画像 / 标签召回 / 探索位 ----
-/** 标签召回：每个「曲风/年代/情绪」组合交集抽取的候选 identity 数 */
+/** 标签召回：首要曲风每个「曲风×年代/情绪」组合交集抽取的候选 identity 数 */
 const TAG_PER_PAIR = 160
-/** 标签召回：稀有标签（倒排规模 ≤ 此值）允许单标签抽样 */
-const TAG_RARE_MAX_LIST = 8000
+/** 标签召回：次要曲风每个组合交集抽取的候选 identity 数（次要曲风只求覆盖、不求量） */
+const TAG_SECONDARY_PER_PAIR = 50
+/** 标签召回：稀有标签（倒排规模 ≤ 此值）允许单标签抽样（放到 10000 让 摇滚/舞曲/OST 也能单抽） */
+const TAG_RARE_MAX_LIST = 10000
 /** 标签召回：每个稀有标签抽取的候选 identity 数 */
 const TAG_RARE_PER_TAG = 60
 /** 标签召回：参与抽样的 identity 上限（避免标签很偏时一次查太多） */
-const TAG_SAMPLED_MAX = 600
+const TAG_SAMPLED_MAX = 1000
 /** 标签召回：合并打分后最多保留的候选数 */
-const TAG_CANDIDATES_MAX = 300
-/** 标签分与歌手亲和度同量级：画像 share 之和 × 该系数 */
-const TAG_WEIGHT_SCALE = 2.5
+const TAG_CANDIDATES_MAX = 400
+/** 标签召回：截断候选时每个主曲风最多保留的候选数（避免 流行 把次要曲风候选挤出候选池） */
+const TAG_CANDIDATES_PER_GENRE = 120
+/** 标签分与歌手亲和度同量级：画像 share 之和 × 该系数（v3.2：2.5 → 1.5，标签路整体降权，让歌手路优先） */
+const TAG_WEIGHT_SCALE = 1.5
 /** 各类标签在标签分中的相对权重（曲风 > 情绪 > 年代 > 语种；语种只参与打分/理由，不单独召回） */
 const TAG_KIND_BOOST: Record<TagKind, number> = { genre: 1, language: 0.4, era: 0.7, mood: 0.8 }
-/** 参与召回的画像标签：每类取前 N 个（语种不参与召回，避免"华语歌"这种覆盖全库的宽泛标签） */
-const TAG_RECALL_TOP: Record<TagKind, number> = { genre: 2, language: 0, era: 2, mood: 2 }
-/** 参与召回的画像标签：最低 share 阈值（太弱的标签不召回，避免噪声） */
-const TAG_RECALL_MIN_SHARE: Record<TagKind, number> = { genre: 0.15, language: 1, era: 0.15, mood: 0.12 }
+/** 参与召回的画像标签：每类取前 N 个（语种不参与召回，避免"华语歌"这种覆盖全库的宽泛标签；曲风取前 4 让次要曲风也参与召回） */
+const TAG_RECALL_TOP: Record<TagKind, number> = { genre: 4, language: 0, era: 2, mood: 2 }
+/** 参与召回的画像标签：最低 share 阈值（曲风阈值 0.02 让次要曲风也能召回，配合排序侧曲风配额实现多样性） */
+const TAG_RECALL_MIN_SHARE: Record<TagKind, number> = { genre: 0.02, language: 1, era: 0.15, mood: 0.12 }
 /** 倒排稀有度基准：tagSpecificity = min(1, (基准/倒排规模)^0.35)，越窄的标签分越高 */
 const TAG_RARITY_REF = 3000
 /** 只命中单一维度时要求的稀有度门槛（≈ 倒排 ≤ 8000 的标签才够格） */
@@ -132,6 +144,8 @@ const TAG_SINGLE_MIN_SPEC = 0.7
 /** 同一标签理由在榜内核心区/整榜上限 */
 const MAX_PER_TAG_CORE = 10
 const MAX_PER_TAG_REASON = 15
+/** 曲风多样性：同一主曲风的标签候选最多占标签配额的 50%（流行不再独占标签路） */
+const TAG_GENRE_QUOTA_RATIO = 0.5
 /** 外部相似理由在榜内上限 */
 const MAX_PER_EXT_REASON = EXT_SIM_MAX_PER_REASON
 /** 全局配额（软配额）：标签理由 ≤ 15% 榜位、外部相似 ≤ 20% 榜位；榜单没被其它路填满时允许回填 */
@@ -215,6 +229,8 @@ export interface TagHint {
   reason: string
   /** tag = 标签画像；external = 外部相似（缺省按 tag 处理，兼容旧调用方） */
   source?: 'tag' | 'external'
+  /** 候选的主曲风（来自 SongTag），排序侧做曲风多样性配额用；缺省不参与曲风配额 */
+  genre?: string
 }
 
 type GroupType = 'artist' | 'album' | 'tag' | 'external'
@@ -283,7 +299,9 @@ export function rankCandidates(
         groupType = hint.source === 'external' ? 'external' : 'tag'
         groupKey = `${groupType}:${hint.reason}`
       }
-      return { mi, uid, rawScore, reason, groupKey, groupType }
+      // 只有标签路候选带主曲风（用于曲风多样性配额）；歌手/专辑/外部候选不参与曲风配额
+      const genre = groupType === 'tag' ? (hint?.genre ?? '') : ''
+      return { mi, uid, rawScore, reason, groupKey, groupType, genre }
     })
     .filter(item => !known.has(item.uid) && !knownSongs.has(songIdentity(item.mi)) && item.reason)
     .sort((a, b) => b.rawScore - a.rawScore)
@@ -312,15 +330,29 @@ export function rankCandidates(
 
   const tagQuota = Math.floor(MAX_RANKED * TAG_QUOTA_RATIO)
   const extQuota = Math.floor(MAX_RANKED * EXT_QUOTA_RATIO)
+  // 曲风多样性：标签路同一主曲风最多占标签配额的 TAG_GENRE_QUOTA_RATIO（软约束，见下方两轮回填）
+  const tagGenreCap = Math.max(2, Math.floor(tagQuota * TAG_GENRE_QUOTA_RATIO))
   const groupCount = new Map<string, number>()
+  const tagGenreCount = new Map<string, number>()
   let tagCount = 0
   let extCount = 0
   const ranked: Array<Song & { reason: string }> = []
   const quotaSkipped: typeof withEff = []
+  const genreCapped = (item: (typeof withEff)[number]): boolean =>
+    item.genre !== '' && (tagGenreCount.get(item.genre) ?? 0) >= tagGenreCap
+  const push = (item: (typeof withEff)[number]): void => {
+    groupCount.set(item.groupKey, (groupCount.get(item.groupKey) ?? 0) + 1)
+    if (item.groupType === 'tag') {
+      tagCount++
+      if (item.genre !== '') tagGenreCount.set(item.genre, (tagGenreCount.get(item.genre) ?? 0) + 1)
+    }
+    if (item.groupType === 'external') extCount++
+    ranked.push({ ...item.mi, uid: item.uid, reason: item.reason })
+  }
   for (const item of withEff) {
     if (ranked.length >= MAX_RANKED) break
     if ((groupCount.get(item.groupKey) ?? 0) >= GROUP_HARD_LIMIT[item.groupType]) continue
-    if (item.groupType === 'tag' && tagCount >= tagQuota) {
+    if (item.groupType === 'tag' && (tagCount >= tagQuota || genreCapped(item))) {
       quotaSkipped.push(item)
       continue
     }
@@ -328,22 +360,27 @@ export function rankCandidates(
       quotaSkipped.push(item)
       continue
     }
-    groupCount.set(item.groupKey, (groupCount.get(item.groupKey) ?? 0) + 1)
-    if (item.groupType === 'tag') tagCount++
-    if (item.groupType === 'external') extCount++
-    ranked.push({ ...item.mi, uid: item.uid, reason: item.reason })
+    push(item)
   }
-  // 软配额回填：榜单未被其它路填满时（画像稀疏用户），把因全局配额跳过的标签/外部候选按有效分补回来，
-  // 避免把榜位留给「为你随机推荐」占位；硬上限（同理由 ≤15/8、同歌手 ≤6）仍然生效。
+  // 软配额回填第一轮：榜单未被其它路填满时（画像稀疏用户），把因全局配额/曲风配额跳过的标签/外部候选
+  // 按有效分补回来——但优先补不触发曲风配额的候选，保持曲风多样性；硬上限（同理由 ≤15/8、同歌手 ≤6）仍生效。
+  const backfilled = new Set<number>()
   if (ranked.length < MAX_RANKED && quotaSkipped.length > 0) {
-    for (const item of quotaSkipped) {
-      if (ranked.length >= MAX_RANKED) break
-      if ((groupCount.get(item.groupKey) ?? 0) >= GROUP_HARD_LIMIT[item.groupType]) continue
-      groupCount.set(item.groupKey, (groupCount.get(item.groupKey) ?? 0) + 1)
-      if (item.groupType === 'tag') tagCount++
-      if (item.groupType === 'external') extCount++
-      ranked.push({ ...item.mi, uid: item.uid, reason: item.reason })
-    }
+    quotaSkipped.forEach((item, i) => {
+      if (ranked.length >= MAX_RANKED) return
+      if ((groupCount.get(item.groupKey) ?? 0) >= GROUP_HARD_LIMIT[item.groupType]) return
+      if (genreCapped(item)) return
+      push(item)
+      backfilled.add(i)
+    })
+  }
+  // 第二轮：候选不够时再放宽曲风配额，按有效分把剩余候选补满榜位（避免出现「为你随机推荐」占位）
+  if (ranked.length < MAX_RANKED && quotaSkipped.length > 0) {
+    quotaSkipped.forEach((item, i) => {
+      if (ranked.length >= MAX_RANKED || backfilled.has(i)) return
+      if ((groupCount.get(item.groupKey) ?? 0) >= GROUP_HARD_LIMIT[item.groupType]) return
+      push(item)
+    })
   }
   return ranked
 }
@@ -613,7 +650,7 @@ export async function recallTagCandidates(
   }
   if (picked.length === 0) return empty
 
-  // 2) 抽样：跨类别交集优先，稀有标签可单抽
+  // 2) 抽样：稀有标签单抽（先抽，保证次要曲风有预算）→ 次要曲风×首要年代/情绪交集 → 首要曲风交集 + 年代×情绪
   const sampled = new Set<string>()
   const addSample = (list: string[], take: number, seedKey: string): void => {
     if (list.length === 0 || sampled.size >= TAG_SAMPLED_MAX) return
@@ -631,12 +668,26 @@ export async function recallTagCandidates(
   const g = pickedByKind.genre
   const e = pickedByKind.era
   const m = pickedByKind.mood
-  const pairs: Array<[{ kind: TagKind; tag: string }, { kind: TagKind; tag: string }]> = []
-  if (g[0] && e[0]) pairs.push([{ kind: 'genre', tag: g[0].tag }, { kind: 'era', tag: e[0].tag }])
-  if (g[0] && m[0]) pairs.push([{ kind: 'genre', tag: g[0].tag }, { kind: 'mood', tag: m[0].tag }])
-  if (g[0] && m[1]) pairs.push([{ kind: 'genre', tag: g[0].tag }, { kind: 'mood', tag: m[1].tag }])
-  if (e[0] && m[0]) pairs.push([{ kind: 'era', tag: e[0].tag }, { kind: 'mood', tag: m[0].tag }])
-  for (const [a, b] of pairs) {
+  for (const p of picked) {
+    const list = index.byTag.get(`${p.kind}:${p.tag}`)
+    if (!list || list.length === 0 || list.length > TAG_RARE_MAX_LIST) continue
+    addSample(list, TAG_RARE_PER_TAG, `tag-rare:${username}:${date}:${p.kind}:${p.tag}`)
+  }
+  const pairs: Array<{ a: { kind: TagKind; tag: string }; b: { kind: TagKind; tag: string }; take: number }> = []
+  // 次要曲风（画像里除首要曲风外的曲风）：只和首要年代/首要情绪求交集，每对少量抽样
+  for (const sec of g.slice(1)) {
+    if (e[0]) {
+      pairs.push({ a: { kind: 'genre', tag: sec.tag }, b: { kind: 'era', tag: e[0].tag }, take: TAG_SECONDARY_PER_PAIR })
+    }
+    if (m[0]) {
+      pairs.push({ a: { kind: 'genre', tag: sec.tag }, b: { kind: 'mood', tag: m[0].tag }, take: TAG_SECONDARY_PER_PAIR })
+    }
+  }
+  if (g[0] && e[0]) pairs.push({ a: { kind: 'genre', tag: g[0].tag }, b: { kind: 'era', tag: e[0].tag }, take: TAG_PER_PAIR })
+  if (g[0] && m[0]) pairs.push({ a: { kind: 'genre', tag: g[0].tag }, b: { kind: 'mood', tag: m[0].tag }, take: TAG_PER_PAIR })
+  if (g[0] && m[1]) pairs.push({ a: { kind: 'genre', tag: g[0].tag }, b: { kind: 'mood', tag: m[1].tag }, take: TAG_PER_PAIR })
+  if (e[0] && m[0]) pairs.push({ a: { kind: 'era', tag: e[0].tag }, b: { kind: 'mood', tag: m[0].tag }, take: TAG_PER_PAIR })
+  for (const { a, b, take } of pairs) {
     const la = index.byTag.get(`${a.kind}:${a.tag}`)
     const lb = index.byTag.get(`${b.kind}:${b.tag}`)
     if (!la || !lb) continue
@@ -648,14 +699,9 @@ export async function recallTagCandidates(
     }
     addSample(
       inter,
-      TAG_PER_PAIR,
+      take,
       `tag-pair:${username}:${date}:${a.kind}:${a.tag}:${b.kind}:${b.tag}`,
     )
-  }
-  for (const p of picked) {
-    const list = index.byTag.get(`${p.kind}:${p.tag}`)
-    if (!list || list.length === 0 || list.length > TAG_RARE_MAX_LIST) continue
-    addSample(list, TAG_RARE_PER_TAG, `tag-rare:${username}:${date}:${p.kind}:${p.tag}`)
   }
   if (sampled.size === 0) return empty
 
@@ -672,7 +718,7 @@ export async function recallTagCandidates(
     return v
   }
   const tagRows = await loadSongTags([...sampled])
-  const scored: Array<{ identity: string; score: number; hits: TagHit[] }> = []
+  const scored: Array<{ identity: string; score: number; hits: TagHit[]; genre: string }> = []
   for (const [identity, row] of tagRows) {
     const tag = row.tag
     if (tag.unknown) continue
@@ -691,14 +737,26 @@ export async function recallTagCandidates(
     for (const mm of tag.mood) consider('mood', mm.tag, mm.weight)
     const hits = [...kindBest.values()]
     if (hits.length === 0) continue
+    // 必须命中画像曲风：只靠年代/情绪/语种匹配的候选（如画像里没有的曲风）不算画像召回，
+    // 避免次要曲风抽样把画像之外的曲风带进榜
+    if (!kindBest.has('genre')) continue
     // 区分度门槛：至少命中两个维度；只命中一个维度时要求该标签本身足够稀有
     if (hits.length < 2 && specificity(hits[0].kind, hits[0].tag) < TAG_SINGLE_MIN_SPEC) continue
     const sum = hits.reduce((acc, h) => acc + h.score, 0)
-    scored.push({ identity, score: TAG_WEIGHT_SCALE * sum, hits })
+    scored.push({ identity, score: TAG_WEIGHT_SCALE * sum, hits, genre: tag.genre[0]?.tag ?? '' })
   }
   if (scored.length === 0) return empty
   scored.sort((a, b) => b.score - a.score || (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0))
-  const top = scored.slice(0, TAG_CANDIDATES_MAX)
+  // 截断候选时每个主曲风最多保留 TAG_CANDIDATES_PER_GENRE 首：避免 流行 高分候选把次要曲风挤光
+  const top: typeof scored = []
+  const perGenre = new Map<string, number>()
+  for (const s of scored) {
+    if (top.length >= TAG_CANDIDATES_MAX) break
+    const cnt = perGenre.get(s.genre) ?? 0
+    if (cnt >= TAG_CANDIDATES_PER_GENRE) continue
+    perGenre.set(s.genre, cnt + 1)
+    top.push(s)
+  }
 
   // 4) 查库内歌曲（按 identity 批量查，限定允许音源）
   const rows = await prisma.musicInfo.findMany({
@@ -719,13 +777,14 @@ export async function recallTagCandidates(
     }
   }
 
-  // 5) 提示表：identity → 标签分 + 理由文案（理由只用聚合后的宽泛类别）
+  // 5) 提示表：identity → 标签分 + 理由文案（理由只用聚合后的宽泛类别）+ 主曲风（排序侧曲风配额用）
   const hints = new Map<string, TagHint>()
   for (const s of top) {
     hints.set(s.identity, {
       score: s.score,
       reason: pickTagReason(s.identity, s.hits, profile),
       source: 'tag',
+      genre: s.genre || undefined,
     })
   }
   return { candidates, hints }
