@@ -53,6 +53,7 @@ vi.mock('@/lib/audio-serve', () => ({
   audioServe: {
     ensureInitialized: vi.fn(async () => {}),
     serve: vi.fn(async () => new Response(null, { status: 200 })),
+    streamDeferred: vi.fn(async () => new Response(null, { status: 200 })),
   },
 }))
 
@@ -157,6 +158,17 @@ describe('GET /api/audio 鉴权矩阵', () => {
     authMode = 'ok'
     const res = await GET(makeRequest({ uid: UID, quality: '320k' }))
     expect(res.status).toBe(200)
+  })
+
+  it('defer=1 → 走 streamDeferred 透传（不落盘），不调用 serve', async () => {
+    authMode = 'ok'
+    const { audioServe } = await import('@/lib/audio-serve')
+    vi.mocked(audioServe.streamDeferred).mockClear()
+    vi.mocked(audioServe.serve).mockClear()
+    const res = await GET(makeRequest({ uid: UID, quality: '320k', defer: '1' }))
+    expect(res.status).toBe(200)
+    expect(audioServe.streamDeferred).toHaveBeenCalledTimes(1)
+    expect(audioServe.serve).not.toHaveBeenCalled()
   })
 
   it('面板启用复合源后，把波宽/hold/首块/整链参数交给 audioServe', async () => {

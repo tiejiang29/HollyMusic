@@ -122,6 +122,40 @@ export interface AudioServeConfig {
   cacheDir: string
 }
 
+/** defer=1 播放/预取请求（缓存 miss 时只透传不落盘）的入参 */
+export interface DeferredServeOptions {
+  cacheKey: string
+  upstreamUrlResolver: UpstreamUrlResolver
+  rangeHeader: string | null
+  ifRangeHeader?: string | null
+  isHead: boolean
+  intervalSec: number
+  minDeclaredBytes?: number | null
+  onBadLanes?: BadLaneReporter
+  candidateResolver?: UpstreamCandidateResolver
+  qualityLadder?: QualityType[]
+  candidateWidth?: number
+  candidateHoldMs?: number
+  firstByteTimeoutMs?: number
+  swapChainTimeoutMs?: number
+}
+
+/** 达标后后台落盘（/api/audio/feedback qualified）的入参 */
+export interface CacheInBackgroundOptions {
+  cacheKey: string
+  upstreamUrlResolver: UpstreamUrlResolver
+  intervalSec: number
+  minDeclaredBytes?: number | null
+  onCached?: () => Promise<void>
+  onBadLanes?: BadLaneReporter
+  candidateResolver?: UpstreamCandidateResolver
+  qualityLadder?: QualityType[]
+  candidateWidth?: number
+  candidateHoldMs?: number
+  firstByteTimeoutMs?: number
+  swapChainTimeoutMs?: number
+}
+
 let cachedConfig: AudioServeConfig | null = null
 
 export function getAudioServeConfig(): AudioServeConfig {
@@ -492,6 +526,110 @@ class AudioServe {
       range !== null,
       opts.isHead
     )
+  }
+
+  // --------------------------------------------------------------------------
+  // 延迟落盘模式（defer=1）：缓存 miss 时只透传，不写盘、不写 DB、不入库
+  // --------------------------------------------------------------------------
+
+  /**
+   * 新客户端（带 defer=1）的播放/预取入口：
+   * - 已缓存（AudioCache）→ 照常从磁盘读，支持 Range/ETag；
+   * - miss → 打开上游后直接透传给客户端，**不写磁盘、不写 AudioCache 表、不触发入库**。
+   *   客户端累计有效播放 ≥ 1/3 后调 /api/audio/feedback(qualified)，
+   *   再由 cacheInBackground() 走正常下载 + 入库流程。
+   */
+  async streamDeferred(opts: DeferredServeOptions): Promise<Response> {
+    const complete = await this.tryServeFromDisk(
+      opts.cacheKey,
+      opts.rangeHeader,
+      opts.isHead,
+      opts.intervalSec,
+      undefined,
+      opts.ifRangeHeader ?? null
+    )
+    if (complete) return complete
+
+    const entry: InflightEntry = {
+      size: null,
+      downloadedBytes: 0,
+      contentType: null,
+      paths: null,
+      done: false,
+      error: null,
+      emitter: new EventEmitter(),
+      payloadVerdict: null,
+      provider: null,
+      platform: null,
+      onBadLanes: opts.onBadLanes,
+      candidateResolver: opts.candidateResolver,
+      qualityLadder: opts.qualityLadder,
+      candidateWidth: opts.candidateWidth,
+      candidateHoldMs: opts.candidateHoldMs,
+      firstByteTimeoutMs: opts.firstByteTimeoutMs,
+      swapChainTimeoutMs: opts.swapChainTimeoutMs,
+    }
+
+    let opened: OpenedUpstream
+    try {
+      opened = await this.openUpstream(
+        opts.cacheKey,
+        entry,
+        opts.upstreamUrlResolver,
+        opts.minDeclaredBytes ?? null,
+        opts.intervalSec
+      )
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger.warn(`[AudioServe] defer 透传打开上游失败 ${opts.cacheKey}: ${message}`)
+      return this.build502(message)
+    }
+
+    logger.debug(
+      `[AudioServe] defer 透传 ${opts.cacheKey} size=${opened.size} type=${opened.contentType}`
+    )
+    return buildPassthroughResponse(
+      opened,
+      opts.rangeHeader,
+      opts.ifRangeHeader ?? null,
+      opts.isHead
+    )
+  }
+
+  /**
+   * 达标后的后台落盘：把整首下载进缓存并触发 onCached（歌词 + 入库）。
+   * 已缓存/进行中直接返回，不重复回源。
+   */
+  async cacheInBackground(opts: CacheInBackgroundOptions): Promise<'cached' | 'inflight' | 'started'> {
+    await this.ensureInitialized()
+    if (this.inflight.has(opts.cacheKey)) return 'inflight'
+
+    const record = await prisma.audioCache.findUnique({ where: { cacheKey: opts.cacheKey } })
+    if (record) {
+      const filePath = path.join(getAudioServeConfig().cacheDir, record.filePath)
+      if (await fileExists(filePath)) return 'cached'
+      await prisma.audioCache.delete({ where: { cacheKey: opts.cacheKey } }).catch(() => {})
+    }
+
+    const entry = await this.startDownload(
+      opts.cacheKey,
+      opts.upstreamUrlResolver,
+      opts.intervalSec,
+      opts.onCached,
+      opts.minDeclaredBytes ?? null,
+      opts.onBadLanes,
+      opts.candidateResolver,
+      opts.qualityLadder,
+      opts.candidateWidth,
+      opts.candidateHoldMs,
+      opts.firstByteTimeoutMs,
+      opts.swapChainTimeoutMs
+    )
+    // 后台下载失败时 runDownload 会 emit('error')；无监听者会同步抛错，
+    // 这里挂一个空监听把失败留给 runDownload 自己的日志（失败不落库，下次再触发）。
+    entry.emitter.on('error', () => {})
+    logger.info(`[AudioServe] 达标后台落盘 ${opts.cacheKey}`)
+    return 'started'
   }
 
   // --------------------------------------------------------------------------
@@ -1682,6 +1820,139 @@ const FOLLOW_CHUNK_SIZE = 256 * 1024
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+/**
+ * 构造「透传上游」响应（defer=1 且缓存 miss 时使用）。
+ *
+ * 把 openUpstream() 已读出的首块 + 上游 reader 直接写给客户端：
+ * - 不写磁盘、不写 AudioCache 表、不触发入库；
+ * - 支持 Range（按需跳过前置字节、只发区间，206 + Content-Range）；
+ * - 客户端断开（cancel）即取消上游 reader，避免继续占上游连接与带宽；
+ * - 每读一块续期 stallTimer（与下载路径同一套 stall 超时语义）。
+ */
+function buildPassthroughResponse(
+  opened: OpenedUpstream,
+  rangeHeader: string | null,
+  ifRangeHeader: string | null,
+  isHead: boolean
+): Response {
+  const { size, reader, preReadChunks, stallTimer } = opened
+  const contentType = opened.contentType ?? 'audio/mpeg'
+  const effectiveRangeHeader = ifRangeAllowsPartial(ifRangeHeader, null) ? rangeHeader : null
+  const range = parseRange(effectiveRangeHeader, size)
+  if (range === 'unsatisfiable') {
+    clearTimeout(stallTimer)
+    reader?.cancel().catch(() => {})
+    return buildUnsatisfiable(size)
+  }
+  const serveRange = range === null ? { start: 0, end: size - 1 } : range
+  const contentLength = serveRange.end - serveRange.start + 1
+  const status = range === null ? 200 : 206
+  const headers: Record<string, string> = {
+    'Content-Type': contentType,
+    'Content-Length': String(contentLength),
+    'Accept-Ranges': 'bytes',
+    // 透传响应不进客户端/中间层 HTTP 缓存：它不是落盘文件，没有稳定 ETag
+    'Cache-Control': 'no-store',
+  }
+  if (range !== null) {
+    headers['Content-Range'] = `bytes ${serveRange.start}-${serveRange.end}/${size}`
+  }
+  if (isHead) {
+    clearTimeout(stallTimer)
+    reader?.cancel().catch(() => {})
+    return new Response(null, { status, headers })
+  }
+
+  let preIdx = 0
+  let curChunk: Uint8Array | null = null
+  let curOff = 0
+  /** 当前块首字节在整个文件里的绝对偏移 */
+  let pos = 0
+  let sent = 0
+  let closed = false
+
+  const cleanup = () => {
+    if (closed) return
+    closed = true
+    clearTimeout(stallTimer)
+    reader?.cancel().catch(() => {})
+  }
+
+  const nextChunk = async (): Promise<Uint8Array | null> => {
+    while (preIdx < preReadChunks.length) {
+      const c = preReadChunks[preIdx++]
+      if (c.length > 0) return c
+    }
+    if (!reader) return null
+    for (;;) {
+      const r = await reader.read()
+      if (r.done) return null
+      if (r.value && r.value.length > 0) {
+        stallTimer.refresh()
+        return r.value
+      }
+    }
+  }
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (sent >= contentLength) {
+          cleanup()
+          controller.close()
+          return
+        }
+        for (;;) {
+          if (!curChunk || curOff >= curChunk.length) {
+            const c = await nextChunk()
+            if (!c) {
+              cleanup()
+              throw new Error(`上游流提前结束：已发 ${sent}/${contentLength}`)
+            }
+            curChunk = c
+            curOff = 0
+          }
+          const absStart = pos
+          const absEnd = pos + (curChunk.length - curOff)
+          const takeStart = Math.max(serveRange.start, absStart)
+          const takeEnd = Math.min(serveRange.end + 1, absEnd)
+          if (takeEnd <= takeStart) {
+            // 整块都在请求区间之外（Range 前缀或已越过终点）→ 丢弃
+            pos = absEnd
+            curOff = curChunk.length
+            if (pos > serveRange.end) {
+              cleanup()
+              controller.close()
+              return
+            }
+            continue
+          }
+          const startOff = curOff + (takeStart - absStart)
+          const len = takeEnd - takeStart
+          const out = curChunk.subarray(startOff, startOff + len)
+          pos = takeEnd
+          curOff = startOff + len
+          sent += len
+          controller.enqueue(out)
+          return // 交还控制权，形成背压
+        }
+      } catch (e) {
+        cleanup()
+        try {
+          controller.error(e)
+        } catch {
+          // 流已被客户端取消
+        }
+      }
+    },
+    cancel() {
+      cleanup()
+    },
+  })
+
+  return new Response(stream, { status, headers })
 }
 
 /**
