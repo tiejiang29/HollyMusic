@@ -95,6 +95,45 @@ export async function getLatestRelease(packageName: string): Promise<AppRelease 
   })
 }
 
+/** update 接口的短缓存：latest 变化很少，30 秒足够，避免每次启动检查都打 DB */
+const LATEST_CACHE_TTL_MS = 30_000
+const LATEST_CACHE_KEY = '__hollyAppReleaseLatestCache__'
+
+interface LatestCacheEntry {
+  at: number
+  value: AppRelease | null
+}
+
+function latestCache(): Map<string, LatestCacheEntry> {
+  const g = globalThis as unknown as Record<string, unknown>
+  let cache = g[LATEST_CACHE_KEY] as Map<string, LatestCacheEntry> | undefined
+  if (!cache) {
+    cache = new Map<string, LatestCacheEntry>()
+    g[LATEST_CACHE_KEY] = cache
+  }
+  return cache
+}
+
+/** 带 30 秒内存缓存的 getLatestRelease；发布/删除时同步失效 */
+export async function getLatestReleaseCached(packageName: string, now = Date.now()): Promise<AppRelease | null> {
+  const cache = latestCache()
+  const hit = cache.get(packageName)
+  if (hit && now - hit.at < LATEST_CACHE_TTL_MS) return hit.value
+  const value = await getLatestRelease(packageName)
+  cache.set(packageName, { at: now, value })
+  if (cache.size > 100) {
+    for (const [k, v] of cache) {
+      if (now - v.at >= LATEST_CACHE_TTL_MS) cache.delete(k)
+    }
+  }
+  return value
+}
+
+/** 测试用：清空 latest 缓存 */
+export function _resetLatestReleaseCache(): void {
+  latestCache().clear()
+}
+
 /** 按包名 + versionCode 精确取一条（下载接口用） */
 export async function findRelease(packageName: string, versionCode: number): Promise<AppRelease | null> {
   return prisma.appRelease.findUnique({
@@ -157,6 +196,7 @@ export async function publishAppRelease(input: PublishAppReleaseInput): Promise<
       `[app-release] 发布 ${packageName} v${versionName} (${versionCode}) ` +
       `${(data.length / 1024 / 1024).toFixed(1)}MB sha256=${sha256.slice(0, 12)}…`
     )
+    latestCache().delete(packageName)
     return toReleaseView(created)
   } catch (e) {
     // 登记失败（如并发撞唯一键）→ 清掉落盘文件，不留孤儿
@@ -170,6 +210,7 @@ export async function deleteAppRelease(id: number): Promise<boolean> {
   const row = await prisma.appRelease.findUnique({ where: { id } })
   if (!row) throw new AppReleaseError('找不到该发布记录', 404)
   await prisma.appRelease.delete({ where: { id } })
+  latestCache().delete(row.packageName)
   await fsp.unlink(path.join(getApkDir(), path.basename(row.fileName))).catch(() => {})
   logger.info(`[app-release] 删除 ${row.packageName} v${row.versionName} (${row.versionCode})`)
   return true
