@@ -92,7 +92,39 @@ interface OpenedUpstream {
   payloadVerdict: 'audio' | 'unverified'
   actualQuality?: QualityType | null
   traceId: string | null
+  /** 本次实际请求的上游地址（透传钉住/原地续流用；resolver 只回裸字符串时也有） */
+  url: string | null
+  /** 前 32KiB 指纹（不足 32KiB 为 null）；与 size 一起标识「这是哪一份文件」 */
+  headHash: string | null
 }
+
+/**
+ * defer=1 透传流的「上游钉住」记录：一次播放实际用的上游地址与文件身份。
+ *
+ * 为什么需要：透传不落盘，客户端中途断流重连（ExoPlayer 自动重试）或拖动会带着
+ * `Range: bytes=N-` 再来一次；每次请求都重新解析候选，可能选到**另一份编码不同的同曲
+ * 文件**（不同音源/平台），按旧偏移直接拼上去字节就乱了——线上实测 FLAC 在拼接点后
+ * 报 PARSING_CONTAINER_MALFORMED。钉住上次胜出的地址，续传就还是同一份字节；
+ * 同一响应内上游掉线也用它原地续流（见 buildPassthroughResponse 的 reopen）。
+ */
+interface DeferredPin {
+  url: string
+  size: number
+  headHash: string | null
+  provider: string | null
+  platform: string | null
+  traceId: string | null
+  expiresAt: number
+}
+
+/** 钉住有效期：覆盖一首歌的播放/重试窗口即可，过期让位给新解析 */
+const DEFERRED_PIN_TTL_MS = 15 * 60_000
+/** 钉住的上游失效后、续传拒绝窗口的剩余寿命（覆盖播放器几秒内的同 Range 重试） */
+const DEFERRED_PIN_FAILED_TTL_MS = 15_000
+/** 钉住表上限（防泄漏，超出按插入序淘汰最旧） */
+const DEFERRED_PIN_LIMIT = 512
+/** 透传响应内上游中途掉线时，原地重开同一上游续流的最大次数（整条响应累计） */
+const PASSTHROUGH_MAX_RESUME = 8
 
 const QUALITY_RANK: Record<QualityType, number> = {
   '128k': 1,
@@ -306,6 +338,8 @@ class AudioServe {
   private readonly readinessFallbackMs = 60_000
   /** 已通过试听校验的 cacheKey（避免每次缓存命中都重复解析文件时长） */
   private readonly verifiedKeys = new Set<string>()
+  /** defer=1 透传流钉住的上游（见 DeferredPin 说明） */
+  private readonly deferredPins = new Map<string, DeferredPin>()
   /** verifiedKeys 上限：超过后整体清空（粗粒度防泄漏，重新校验一遍代价可接受） */
   private static readonly VERIFIED_KEYS_LIMIT = 10_000
   /**
@@ -548,7 +582,11 @@ class AudioServe {
       undefined,
       opts.ifRangeHeader ?? null
     )
-    if (complete) return complete
+    if (complete) {
+      // 落盘后磁盘文件才是唯一事实来源，钉住的上游可以放手了
+      this.deferredPins.delete(opts.cacheKey)
+      return complete
+    }
 
     const entry: InflightEntry = {
       size: null,
@@ -570,20 +608,81 @@ class AudioServe {
       swapChainTimeoutMs: opts.swapChainTimeoutMs,
     }
 
-    let opened: OpenedUpstream
-    try {
-      opened = await this.openUpstream(
+    const minDeclared = opts.minDeclaredBytes ?? null
+    const pin = this.getDeferredPin(opts.cacheKey)
+    // 非零起点的 Range = 客户端手里已经有这份文件的前缀（中途断流重试 / 拖动）。
+    // 此时不能把另一份同曲文件的字节按旧偏移接上去，否则容器直接拼坏。
+    const continuation = isNonZeroRangeStart(opts.rangeHeader, opts.ifRangeHeader ?? null)
+
+    let opened: OpenedUpstream | null = null
+    if (pin) {
+      const pinned = await this.openPinnedUpstream(
         opts.cacheKey,
         entry,
-        opts.upstreamUrlResolver,
-        opts.minDeclaredBytes ?? null,
+        pin,
+        minDeclared,
         opts.intervalSec
       )
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e)
-      logger.warn(`[AudioServe] defer 透传打开上游失败 ${opts.cacheKey}: ${message}`)
-      return this.build502(message)
+      if (pinned && AudioServe.sameDeferredFile(pin, pinned)) {
+        opened = pinned
+        this.setDeferredPin(opts.cacheKey, pinned)
+      } else {
+        if (pinned) discardOpenedUpstream(pinned)
+        if (continuation) {
+          // 钉住的上游已经不可用，重新解析大概率是另一份字节：宁可让客户端从头重取，
+          // 也不把两份文件的字节拼成一条流。
+          // 钉住留个短命尾巴：播放器几秒内还会对同一个 Range 重试，期间继续拒绝换源拼接；
+          // 等它放弃并从头重取（Range 起点 0）时再重新解析。
+          pin.expiresAt = Math.min(pin.expiresAt, Date.now() + DEFERRED_PIN_FAILED_TTL_MS)
+          this.deferredPins.set(opts.cacheKey, pin)
+          logger.warn(`[AudioServe] defer 续传时原上游已失效，拒绝换源拼接: ${opts.cacheKey}`)
+          return this.build503Retry('原上游已失效，请从头重新播放')
+        }
+        this.deferredPins.delete(opts.cacheKey)
+      }
     }
+
+    if (!opened) {
+      try {
+        opened = await this.openUpstream(
+          opts.cacheKey,
+          entry,
+          opts.upstreamUrlResolver,
+          minDeclared,
+          opts.intervalSec
+        )
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e)
+        logger.warn(`[AudioServe] defer 透传打开上游失败 ${opts.cacheKey}: ${message}`)
+        return this.build502(message)
+      }
+    }
+
+    // 钉住这份透传实际用的上游：后续 Range 续传、同一响应内的掉线续流都必须是同一份字节
+    this.setDeferredPin(opts.cacheKey, opened)
+    const pinnedUrl = opened.url
+    const pinnedProvider = opened.provider
+    const pinnedPlatform = opened.platform
+    const pinnedTraceId = opened.traceId
+    const openedSize = opened.size
+    const openedHead = opened.headHash
+    const reopen = pinnedUrl
+      ? async (): Promise<OpenedUpstream | null> => {
+          const next = await this.openPinnedUpstream(
+            opts.cacheKey,
+            entry,
+            { url: pinnedUrl, provider: pinnedProvider, platform: pinnedPlatform, traceId: pinnedTraceId },
+            minDeclared,
+            opts.intervalSec
+          )
+          if (!next) return null
+          if (next.size !== openedSize || (openedHead && next.headHash && next.headHash !== openedHead)) {
+            discardOpenedUpstream(next)
+            return null
+          }
+          return next
+        }
+      : undefined
 
     logger.debug(
       `[AudioServe] defer 透传 ${opts.cacheKey} size=${opened.size} type=${opened.contentType}`
@@ -592,8 +691,73 @@ class AudioServe {
       opened,
       opts.rangeHeader,
       opts.ifRangeHeader ?? null,
-      opts.isHead
+      opts.isHead,
+      reopen
     )
+  }
+
+  private getDeferredPin(cacheKey: string): DeferredPin | null {
+    const pin = this.deferredPins.get(cacheKey)
+    if (!pin) return null
+    if (pin.expiresAt <= Date.now()) {
+      this.deferredPins.delete(cacheKey)
+      return null
+    }
+    return pin
+  }
+
+  private setDeferredPin(cacheKey: string, opened: OpenedUpstream): void {
+    if (!opened.url) return
+    if (this.deferredPins.size >= DEFERRED_PIN_LIMIT && !this.deferredPins.has(cacheKey)) {
+      const oldest = this.deferredPins.keys().next().value
+      if (oldest !== undefined) this.deferredPins.delete(oldest)
+    }
+    this.deferredPins.set(cacheKey, {
+      url: opened.url,
+      size: opened.size,
+      headHash: opened.headHash,
+      provider: opened.provider,
+      platform: opened.platform,
+      traceId: opened.traceId,
+      expiresAt: Date.now() + DEFERRED_PIN_TTL_MS,
+    })
+  }
+
+  private static sameDeferredFile(
+    pin: Pick<DeferredPin, 'size' | 'headHash'>,
+    opened: Pick<OpenedUpstream, 'size' | 'headHash'>
+  ): boolean {
+    if (pin.size !== opened.size) return false
+    if (pin.headHash && opened.headHash) return pin.headHash === opened.headHash
+    return true
+  }
+
+  /** 直接用钉住的上游地址开流（不走候选竞速；失败即 null，由调用方决定降级或拒绝） */
+  private async openPinnedUpstream(
+    cacheKey: string,
+    entry: InflightEntry,
+    pin: Pick<DeferredPin, 'url' | 'provider' | 'platform' | 'traceId'>,
+    minDeclaredBytes: number | null,
+    intervalSec: number
+  ): Promise<OpenedUpstream | null> {
+    try {
+      return await this.openUpstream(
+        cacheKey,
+        entry,
+        async () => ({
+          url: pin.url,
+          provider: pin.provider,
+          platform: pin.platform,
+          traceId: pin.traceId ?? undefined,
+        }),
+        minDeclaredBytes,
+        intervalSec,
+        0,
+        false
+      )
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -1265,6 +1429,8 @@ class AudioServe {
         payloadVerdict: entry.payloadVerdict === 'audio' ? 'audio' : 'unverified',
         actualQuality,
         traceId,
+        url,
+        headHash: preHead.hash(),
       }
     }
   }
@@ -1822,6 +1988,29 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+/** 关掉一条已打开但不再使用的上游流 */
+function discardOpenedUpstream(opened: OpenedUpstream): void {
+  clearTimeout(opened.stallTimer)
+  opened.reader?.cancel().catch(() => {})
+}
+
+/**
+ * Range 是否是「非零起点」的续传请求。
+ *
+ * 客户端带着 `bytes=N-`（N > 0）来，说明它手里已经有这份文件的前 0..N-1 字节，
+ * 服务端必须交付同一份文件的后缀；If-Range 校验不过时服务端会忽略 Range 整段重发，
+ * 那种情况不算续传。
+ */
+function isNonZeroRangeStart(rangeHeader: string | null, ifRangeHeader: string | null): boolean {
+  if (!rangeHeader || !ifRangeAllowsPartial(ifRangeHeader, null)) return false
+  if (!rangeHeader.startsWith('bytes=')) return false
+  const spec = rangeHeader.slice(6).trim()
+  const m = spec.match(/^(\d+)-(\d*)$/)
+  if (!m) return false
+  const start = parseInt(m[1], 10)
+  return Number.isFinite(start) && start > 0
+}
+
 /**
  * 构造「透传上游」响应（defer=1 且缓存 miss 时使用）。
  *
@@ -1829,21 +2018,23 @@ function sleep(ms: number): Promise<void> {
  * - 不写磁盘、不写 AudioCache 表、不触发入库；
  * - 支持 Range（按需跳过前置字节、只发区间，206 + Content-Range）；
  * - 客户端断开（cancel）即取消上游 reader，避免继续占上游连接与带宽；
- * - 每读一块续期 stallTimer（与下载路径同一套 stall 超时语义）。
+ * - 每读一块续期 stallTimer（与下载路径同一套 stall 超时语义）；
+ * - 上游中途掉线时用 `reopen`（同一份文件的上游）原地续流：已发字节不重发，
+ *   客户端看到的还是一条完整响应，不会触发播放器的断流重试/换源拼接。
  */
 function buildPassthroughResponse(
   opened: OpenedUpstream,
   rangeHeader: string | null,
   ifRangeHeader: string | null,
-  isHead: boolean
+  isHead: boolean,
+  reopen?: () => Promise<OpenedUpstream | null>
 ): Response {
-  const { size, reader, preReadChunks, stallTimer } = opened
+  const size = opened.size
   const contentType = opened.contentType ?? 'audio/mpeg'
   const effectiveRangeHeader = ifRangeAllowsPartial(ifRangeHeader, null) ? rangeHeader : null
   const range = parseRange(effectiveRangeHeader, size)
   if (range === 'unsatisfiable') {
-    clearTimeout(stallTimer)
-    reader?.cancel().catch(() => {})
+    discardOpenedUpstream(opened)
     return buildUnsatisfiable(size)
   }
   const serveRange = range === null ? { start: 0, end: size - 1 } : range
@@ -1860,38 +2051,88 @@ function buildPassthroughResponse(
     headers['Content-Range'] = `bytes ${serveRange.start}-${serveRange.end}/${size}`
   }
   if (isHead) {
-    clearTimeout(stallTimer)
-    reader?.cancel().catch(() => {})
+    discardOpenedUpstream(opened)
     return new Response(null, { status, headers })
   }
 
-  let preIdx = 0
+  let reader = opened.reader
+  let stallTimer: NodeJS.Timeout | null = opened.stallTimer
+  let pendingChunks = opened.preReadChunks
+  let pendingIdx = 0
+  /** 当前上游流里下一字节在整文件中的绝对偏移（续流重开后从 0 重算） */
+  let upstreamPos = 0
   let curChunk: Uint8Array | null = null
+  /** curChunk[0] 在整文件中的绝对偏移 */
+  let curChunkStart = 0
   let curOff = 0
-  /** 当前块首字节在整个文件里的绝对偏移 */
-  let pos = 0
+  /** 已发给客户端的字节数（相对 serveRange.start） */
   let sent = 0
   let closed = false
+  let resumeCount = 0
 
   const cleanup = () => {
     if (closed) return
     closed = true
-    clearTimeout(stallTimer)
-    reader?.cancel().catch(() => {})
+    if (stallTimer) {
+      clearTimeout(stallTimer)
+      stallTimer = null
+    }
+    const r = reader
+    reader = null
+    r?.cancel().catch(() => {})
   }
 
-  const nextChunk = async (): Promise<Uint8Array | null> => {
-    while (preIdx < preReadChunks.length) {
-      const c = preReadChunks[preIdx++]
-      if (c.length > 0) return c
-    }
-    if (!reader) return null
+  const nextChunk = async (): Promise<{ chunk: Uint8Array; start: number } | null> => {
     for (;;) {
-      const r = await reader.read()
+      while (pendingIdx < pendingChunks.length) {
+        const c = pendingChunks[pendingIdx++]
+        if (c.length > 0) {
+          const start = upstreamPos
+          upstreamPos += c.length
+          return { chunk: c, start }
+        }
+      }
+      if (!reader) return null
+      const activeReader = reader
+      let r: ReadableStreamReadResult<Uint8Array>
+      try {
+        r = await activeReader.read()
+      } catch (e) {
+        // 上游中途断流/被 stall 超时 abort：同源重开，从已交付位置接着流。
+        // 重开的是同一份文件（size + 前 32KiB 指纹一致），跳过已交付的前缀即可无缝衔接。
+        if (closed) throw e
+        if (!reopen || resumeCount >= PASSTHROUGH_MAX_RESUME) throw e
+        resumeCount++
+        reader = null
+        if (stallTimer) {
+          clearTimeout(stallTimer)
+          stallTimer = null
+        }
+        activeReader.cancel().catch(() => {})
+        let next: OpenedUpstream | null = null
+        try {
+          next = await reopen()
+        } catch {
+          next = null
+        }
+        if (!next) throw e
+        if (closed) {
+          discardOpenedUpstream(next)
+          throw e
+        }
+        reader = next.reader
+        stallTimer = next.stallTimer
+        pendingChunks = next.preReadChunks
+        pendingIdx = 0
+        upstreamPos = 0
+        continue
+      }
       if (r.done) return null
       if (r.value && r.value.length > 0) {
-        stallTimer.refresh()
-        return r.value
+        stallTimer?.refresh()
+        const start = upstreamPos
+        upstreamPos += r.value.length
+        return { chunk: r.value, start }
       }
     }
   }
@@ -1906,35 +2147,33 @@ function buildPassthroughResponse(
         }
         for (;;) {
           if (!curChunk || curOff >= curChunk.length) {
-            const c = await nextChunk()
-            if (!c) {
+            const next = await nextChunk()
+            if (!next) {
               cleanup()
               throw new Error(`上游流提前结束：已发 ${sent}/${contentLength}`)
             }
-            curChunk = c
+            curChunk = next.chunk
+            curChunkStart = next.start
             curOff = 0
           }
-          const absStart = pos
-          const absEnd = pos + (curChunk.length - curOff)
-          const takeStart = Math.max(serveRange.start, absStart)
-          const takeEnd = Math.min(serveRange.end + 1, absEnd)
-          if (takeEnd <= takeStart) {
-            // 整块都在请求区间之外（Range 前缀或已越过终点）→ 丢弃
-            pos = absEnd
+          const wantStart = serveRange.start + sent
+          const chunkEnd = curChunkStart + curChunk.length
+          if (chunkEnd <= wantStart) {
+            // 整块都在需要的起点之前（Range 前缀，或续流重开后的已交付前缀）→ 丢弃
             curOff = curChunk.length
-            if (pos > serveRange.end) {
-              cleanup()
-              controller.close()
-              return
-            }
             continue
           }
-          const startOff = curOff + (takeStart - absStart)
-          const len = takeEnd - takeStart
-          const out = curChunk.subarray(startOff, startOff + len)
-          pos = takeEnd
-          curOff = startOff + len
-          sent += len
+          if (curChunkStart + curOff > serveRange.end) {
+            cleanup()
+            controller.close()
+            return
+          }
+          const takeStart = Math.max(wantStart, curChunkStart + curOff)
+          const takeEnd = Math.min(serveRange.end + 1, chunkEnd)
+          const startOff = takeStart - curChunkStart
+          const out = curChunk.subarray(startOff, takeEnd - curChunkStart)
+          curOff = takeEnd - curChunkStart
+          sent += out.length
           controller.enqueue(out)
           return // 交还控制权，形成背压
         }

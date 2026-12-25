@@ -164,6 +164,167 @@ describe('AudioServe.streamDeferred() 透传不落盘', () => {
     expect(res.headers.get('content-length')).toBe(String(total))
     expect((await res.arrayBuffer()).byteLength).toBe(0)
   })
+
+  it('非零起点 Range 续传钉住原上游：不重新解析、不换源拼接', async () => {
+    const a = Buffer.concat(makeChunks(40_000, 4))
+    const bChunks = makeChunks(40_000, 4)
+    // 第二份文件把 50..249 字节改掉，确保与第一份明显不同（且仍保留 ID3 头）
+    bChunks[0].fill(0xaa, 50, 250)
+    const b = Buffer.concat(bChunks)
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const buf = url.includes('lane-a') ? a : b
+      return new Response(new Uint8Array(buf), {
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg', 'content-length': String(buf.length) },
+      })
+    })
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+    let calls = 0
+    const resolver = async () => (++calls === 1 ? 'https://example.com/lane-a' : 'https://example.com/lane-b')
+
+    const first = await audioServe.streamDeferred({
+      cacheKey: 'kw:pin-1:320k',
+      upstreamUrlResolver: resolver,
+      rangeHeader: null,
+      isHead: false,
+      intervalSec: 180,
+    })
+    expect(first.status).toBe(200)
+    expect(Buffer.from(await first.arrayBuffer()).equals(a)).toBe(true)
+    expect(calls).toBe(1)
+
+    // 续传：Range 起点 > 0，必须还是 lane-a 的字节，且不再调用 resolver
+    const second = await audioServe.streamDeferred({
+      cacheKey: 'kw:pin-1:320k',
+      upstreamUrlResolver: resolver,
+      rangeHeader: 'bytes=100-199',
+      isHead: false,
+      intervalSec: 180,
+    })
+    expect(second.status).toBe(206)
+    expect(second.headers.get('content-range')).toBe('bytes 100-199/40000')
+    const body = Buffer.from(await second.arrayBuffer())
+    expect(body.equals(a.subarray(100, 200))).toBe(true)
+    expect(body.equals(b.subarray(100, 200))).toBe(false)
+    expect(calls).toBe(1)
+    expect(fetchSpy.mock.calls.every(c => String(c[0]).includes('lane-a'))).toBe(true)
+  })
+
+  it('钉住的上游失效且是续传 → 503，不换源把两份字节拼起来', async () => {
+    const a = Buffer.concat(makeChunks(40_000, 4))
+    const bChunks = makeChunks(40_000, 4)
+    bChunks[0].fill(0xaa, 50, 250)
+    const b = Buffer.concat(bChunks)
+    let laneADead = false
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('lane-a')) {
+        if (laneADead) throw new Error('socket hang up')
+        return new Response(new Uint8Array(a), {
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg', 'content-length': String(a.length) },
+        })
+      }
+      return new Response(new Uint8Array(b), {
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg', 'content-length': String(b.length) },
+      })
+    })
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+    let calls = 0
+    const resolver = async () => (++calls === 1 ? 'https://example.com/lane-a' : 'https://example.com/lane-b')
+
+    const first = await audioServe.streamDeferred({
+      cacheKey: 'kw:pin-2:320k',
+      upstreamUrlResolver: resolver,
+      rangeHeader: null,
+      isHead: false,
+      intervalSec: 180,
+    })
+    expect(first.status).toBe(200)
+    await first.arrayBuffer()
+
+    laneADead = true
+    const second = await audioServe.streamDeferred({
+      cacheKey: 'kw:pin-2:320k',
+      upstreamUrlResolver: resolver,
+      rangeHeader: 'bytes=20000-',
+      isHead: false,
+      intervalSec: 180,
+    })
+    expect(second.status).toBe(503)
+    // 没有去解析 lane-b
+    expect(calls).toBe(1)
+    expect(fetchSpy.mock.calls.some(c => String(c[0]).includes('lane-b'))).toBe(false)
+
+    // 同一 Range 重试仍然拒绝（不趁钉住已失效去换源拼接）
+    const third = await audioServe.streamDeferred({
+      cacheKey: 'kw:pin-2:320k',
+      upstreamUrlResolver: resolver,
+      rangeHeader: 'bytes=20000-',
+      isHead: false,
+      intervalSec: 180,
+    })
+    expect(third.status).toBe(503)
+    expect(calls).toBe(1)
+
+    // 从头重取（无 Range）才允许重新解析换源，新流从 0 开始是自洽的
+    const restart = await audioServe.streamDeferred({
+      cacheKey: 'kw:pin-2:320k',
+      upstreamUrlResolver: resolver,
+      rangeHeader: null,
+      isHead: false,
+      intervalSec: 180,
+    })
+    expect(restart.status).toBe(200)
+    expect(Buffer.from(await restart.arrayBuffer()).equals(b)).toBe(true)
+    expect(calls).toBe(2)
+  })
+
+  it('上游中途断流 → 同一上游原地续流，响应不断、字节完整', async () => {
+    const chunks = makeChunks(200_000, 20)
+    const expected = Buffer.concat(chunks)
+    let call = 0
+    const fetchSpy = vi.fn(async () => {
+      call++
+      const failing = call === 1
+      let idx = 0
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (idx >= chunks.length) {
+            controller.close()
+            return
+          }
+          // 第一次请求：先给 4 块（openUpstream 预读 32KiB 用掉）再多给 2 块后断流
+          if (failing && idx === 6) {
+            controller.error(new Error('socket hang up'))
+            return
+          }
+          controller.enqueue(new Uint8Array(chunks[idx++]))
+        },
+      })
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg', 'content-length': String(expected.length) },
+      })
+    })
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+
+    const res = await audioServe.streamDeferred({
+      cacheKey: 'kw:resume-1:320k',
+      upstreamUrlResolver: async () => 'https://example.com/stable-lane',
+      rangeHeader: null,
+      isHead: false,
+      intervalSec: 180,
+    })
+    expect(res.status).toBe(200)
+    const body = Buffer.from(await res.arrayBuffer())
+    expect(body.length).toBe(expected.length)
+    expect(body.equals(expected)).toBe(true)
+    expect(call).toBeGreaterThanOrEqual(2)
+    expect(fetchSpy.mock.calls.every(c => String(c[0]).includes('stable-lane'))).toBe(true)
+  })
 })
 
 describe('AudioServe.cacheInBackground() 达标后台落盘', () => {
