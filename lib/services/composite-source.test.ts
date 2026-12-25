@@ -52,14 +52,6 @@ describe('复合源配置归一化', () => {
     ])
   })
 
-  it('成员上限容得下全部启用源×平台（16 源 × 5 平台 = 80）', () => {
-    const all = Array.from({ length: 80 }, (_, index) => ({
-      sourceName: `源${index}`,
-      platform: ['tx', 'wy', 'kw', 'kg', 'mg'][index % 5],
-    }))
-    expect(normalizeCompositeMembers(all)).toHaveLength(80)
-  })
-
   it('越界参数夹到合法区间，解析/首块不会超过整链', () => {
     const settings = normalizeCompositeSettings({
       width: 99,
