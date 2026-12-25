@@ -61,7 +61,7 @@ export const DEFAULT_COMPOSITE_SETTINGS: CompositeSettings = {
 let settingsCache: CompositeSettings | null = null
 
 const VALID_PLATFORMS = new Set<SourceType>(['tx', 'wy', 'kw', 'kg', 'mg'])
-const MAX_MEMBERS = 64
+const MAX_MEMBERS = 128
 
 export class CompositeSourceError extends Error {
   constructor(message: string, public readonly status = 400) {
