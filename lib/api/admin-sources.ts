@@ -48,7 +48,7 @@ export function startSourceProbe(): Promise<{ started: boolean }> {
 /** 一条「按周测结果改配置」的建议：一个源的一个方向算一条，`platforms` 是这一组涉及的平台。`patch` 不下发：固化时服务端自己重算 */
 export interface SourceAdvice {
   id: string
-  kind: 'add-pt' | 'drop-pt' | 'priority'
+  kind: 'add-pt' | 'drop-pt' | 'priority' | 'add-member' | 'drop-member'
   path: string
   source: string
   platforms: string[]

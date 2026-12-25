@@ -12,7 +12,7 @@
  * 另有一条流程性的：固化只认 id，值由服务端重算（客户端拿着旧页面也写不进旧值）。
  */
 
-import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   prisma: {
@@ -38,8 +38,10 @@ vi.mock('@/lib/services/app-setting', () => ({
   writeSetting: async (key: string, value: unknown) => { mocks.settings.set(key, value) },
 }))
 
-const { computeAdvice, applyAdvice, buildAdvice, UNDO_SETTING_KEY } = await import('@/lib/services/source-advice')
+const { computeAdvice, applyAdvice, buildAdvice, undoAdvice, UNDO_SETTING_KEY } = await import('@/lib/services/source-advice')
 const { probeCellKey } = await import('@/lib/services/source-probe')
+const { COMPOSITE_SETTING_KEY, _clearCompositeSettingsCacheForTest } = await import('@/lib/services/composite-source')
+const { sourceHealth } = await import('@/lib/server/source-health')
 
 type CellSeed = { ok?: number; bad?: number; samples?: number; latencies?: number[]; badReason?: string | null }
 
@@ -283,5 +285,184 @@ describe('固化：只认 id', () => {
     expect(await applyAdvice(['drop-pt:custom-sources/甲.js'])).toEqual({ applied: 0, changed: 0 })
     expect(mocks.updates).not.toHaveBeenCalled()
     expect(mocks.settings.size).toBe(0)
+  })
+})
+
+describe('computeAdvice：聚合成员增删', () => {
+  it('两批全坏才摘成员；单批坏不摘；假音频单次即摘（即使两批都出货）', () => {
+    const rows = [source('甲', 1, ['kw', 'tx']), source('乙', 2, ['kw'])]
+    const b1 = batch({ 甲: { tx: { bad: 2, badReason: '取址超时' }, kw: { ok: 2 } }, 乙: { kw: { ok: 2 } } }, new Date(Date.UTC(2026, 9, 8)))
+    const b2 = batch({ 甲: { tx: { bad: 2 }, kw: { ok: 2 } }, 乙: { kw: { ok: 2 } } }, new Date(Date.UTC(2026, 9, 1)))
+    const members = [
+      { sourceName: '甲', platform: 'tx' },
+      { sourceName: '甲', platform: 'kw' },
+      { sourceName: '乙', platform: 'kw' },
+    ]
+    const out = computeAdvice(rows, [b1, b2], {
+      members,
+      fakeKeys: new Set([probeCellKey('甲', 'kw')]),
+    })
+    const drops = out.filter(a => a.kind === 'drop-member')
+    expect(drops.map(a => `${a.source}:${a.platforms.join('+')}`)).toEqual(['甲:kw+tx'])
+    const evidence = drops[0].evidence
+    expect(evidence).toContain('假音频')
+    expect(evidence).toContain('连续两批判坏')
+    expect(drops[0].patch.member).toEqual({ sourceName: '甲', add: [], remove: ['kw', 'tx'] })
+  })
+
+  it('单批坏的另一批没测到 ⇒ 不摘成员（与 pt 同一套不对称门槛）', () => {
+    const rows = [source('甲', 1, ['kw'])]
+    const out = computeAdvice(rows, [
+      batch({ 甲: { kw: { bad: 2 } } }, new Date(Date.UTC(2026, 9, 8))),
+      batch({}, new Date(Date.UTC(2026, 9, 1))),
+    ], { members: [{ sourceName: '甲', platform: 'kw' }] })
+    expect(out.filter(a => a.kind === 'drop-member')).toEqual([])
+  })
+
+  it('死成员：pt 已不含该平台、源已停用/删除 ⇒ 建议摘掉，哪怕周测出货', () => {
+    const rows = [source('甲', 1, ['kw'])]
+    const b1 = batch({ 甲: { tx: { ok: 2 }, kw: { ok: 2 } } }, new Date(Date.UTC(2026, 9, 8)))
+    const b2 = batch({ 甲: { tx: { ok: 2 }, kw: { ok: 2 } } }, new Date(Date.UTC(2026, 9, 1)))
+    const out = computeAdvice(rows, [b1, b2], {
+      members: [
+        { sourceName: '甲', platform: 'tx' },
+        { sourceName: '已停用的乙', platform: 'kw' },
+      ],
+    })
+    const drops = out.filter(a => a.kind === 'drop-member')
+    expect(drops.map(a => `${a.source}:${a.platforms.join('+')}`)).toEqual(['甲:tx', '已停用的乙:kw'])
+    expect(drops[0].evidence).toContain('死成员')
+    expect(drops[1].evidence).toContain('死成员')
+  })
+
+  it('最新一批出货且 pt 允许才加成员；pt 不允许的不加；证据区分「上一批没测到」', () => {
+    const rows = [source('甲', 1, ['kw']), source('乙', 2, ['kw', 'tx'])]
+    const out = computeAdvice(rows, [
+      batch({ 甲: { kw: { ok: 2 }, tx: { ok: 2 } }, 乙: { kw: { ok: 2, latencies: [120, 160] } } }, new Date(Date.UTC(2026, 9, 8))),
+      batch({ 甲: { kw: { ok: 2 } } }, new Date(Date.UTC(2026, 9, 1))),
+    ], { members: [{ sourceName: '甲', platform: 'kw' }] })
+    const adds = out.filter(a => a.kind === 'add-member')
+    // 甲 tx 虽然出货但 pt 不含 tx，不加；甲 kw 已在成员里，不加
+    expect(adds.map(a => `${a.source}:${a.platforms.join('+')}`)).toEqual(['乙:kw'])
+    expect(adds[0].action).toBe('把 酷我 加进聚合成员')
+    expect(adds[0].evidence).toContain('最近一批 2/2 出货，中位 120ms')
+    expect(adds[0].evidence).toContain('上一批没测到这一格')
+    expect(adds[0].patch.member).toEqual({ sourceName: '乙', add: ['kw'], remove: [] })
+  })
+
+  it('只有一批周测时加成员照样提，证据写「只有这一批周测可比」', () => {
+    const rows = [source('甲', 1, ['kw'])]
+    const out = computeAdvice(rows, [
+      batch({ 甲: { kw: { ok: 2 } } }, new Date(Date.UTC(2026, 9, 8))),
+    ], { members: [] })
+    const adds = out.filter(a => a.kind === 'add-member')
+    expect(adds).toHaveLength(1)
+    expect(adds[0].evidence).toContain('只有这一批周测可比')
+  })
+
+  it('先算摘掉的名额再按出货率排序加，加到上限为止（64 上限不越界）', () => {
+    const rows = [source('稳的', 1, ['kw', 'tx']), source('弱的', 2, ['kw', 'tx'])]
+    const b1 = batch({
+      稳的: { kw: { ok: 2 }, tx: { ok: 2 } },
+      弱的: { kw: { ok: 1, bad: 1 }, tx: { ok: 1, bad: 1 } },
+    }, new Date(Date.UTC(2026, 9, 8)))
+    const out = computeAdvice(rows, [b1], {
+      // 3 个成员里 2 个是死成员，摘掉后剩 1，上限 2 ⇒ 只剩 1 个名额
+      members: [
+        { sourceName: '稳的', platform: 'kw' },
+        { sourceName: '占位', platform: 'kw' },
+        { sourceName: '已停用的丙', platform: 'kw' },
+      ],
+      maxMembers: 2,
+    })
+    const drops = out.filter(a => a.kind === 'drop-member')
+    const adds = out.filter(a => a.kind === 'add-member')
+    expect(drops.map(a => a.source)).toEqual(['占位', '已停用的丙'])
+    // 只剩 1 格：稳的出货率 100% 先拿，弱的拿不到
+    expect(adds.map(a => `${a.source}:${a.platforms.join('+')}`)).toEqual(['稳的:tx'])
+    const totalMembers = 3 - drops.reduce((n, a) => n + a.platforms.length, 0)
+      + adds.reduce((n, a) => n + a.platforms.length, 0)
+    expect(totalMembers).toBeLessThanOrEqual(2)
+  })
+})
+
+describe('聚合成员固化与撤销', () => {
+  const baseComposite = {
+    enabled: true,
+    members: [{ sourceName: '甲', platform: 'tx' }],
+    crossPlatformMode: 'fallback',
+    width: 6,
+    holdMs: 2_000,
+    resolveMs: 8_000,
+    headerMs: 3_000,
+    chainMs: 12_000,
+  }
+
+  beforeEach(() => {
+    mocks.updates.mockClear()
+    mocks.settings.clear()
+    mocks.configText = '{"sources":[]}'
+    _clearCompositeSettingsCacheForTest()
+  })
+
+  afterEach(() => {
+    _clearCompositeSettingsCacheForTest()
+    mocks.settings.delete(COMPOSITE_SETTING_KEY)
+  })
+
+  const twoRuns = () => mocks.prisma.sourceProbeRun.findMany.mockResolvedValue([
+    { startedAt: new Date(Date.UTC(2026, 9, 8)) }, { startedAt: new Date(Date.UTC(2026, 9, 1)) },
+  ] as never)
+
+  it('勾 drop-member + add-member ⇒ 先摘后加写回 composite 配置，快照带 composite，可撤销', async () => {
+    mocks.config.sources = [
+      { path: 'custom-sources/甲.js', name: '甲', priority: 1, enabled: true, pt: ['kw', 'tx'] },
+      { path: 'custom-sources/乙.js', name: '乙', priority: 2, enabled: true, pt: ['kw'] },
+    ]
+    mocks.settings.set(COMPOSITE_SETTING_KEY, baseComposite)
+    twoRuns()
+    const row = (runAt: Date, source: string, platform: string, outcome: string) =>
+      ({ runAt, source, platform, outcome, latencyMs: outcome === 'ok' ? 120 : 0, reason: outcome === 'ok' ? null : '取址超时' })
+    mocks.prisma.sourceProbeResult.findMany.mockResolvedValue([
+      row(new Date(Date.UTC(2026, 9, 8)), '甲', 'tx', 'timeout'), row(new Date(Date.UTC(2026, 9, 1)), '甲', 'tx', 'timeout'),
+      row(new Date(Date.UTC(2026, 9, 8)), '乙', 'kw', 'ok'), row(new Date(Date.UTC(2026, 9, 1)), '乙', 'kw', 'ok'),
+    ] as never)
+
+    const view = await buildAdvice()
+    const ids = view.suggestions.filter(a => a.kind === 'drop-member' || a.kind === 'add-member').map(a => a.id)
+    expect(ids).toEqual(['drop-member:custom-sources/甲.js', 'add-member:custom-sources/乙.js'])
+
+    await applyAdvice(ids)
+    const saved = mocks.settings.get(COMPOSITE_SETTING_KEY) as typeof baseComposite
+    expect(saved.members).toEqual([{ sourceName: '乙', platform: 'kw' }])
+    expect(mocks.settings.get(UNDO_SETTING_KEY)).toMatchObject({ composite: { members: [{ sourceName: '甲', platform: 'tx' }] } })
+
+    await undoAdvice()
+    const restored = mocks.settings.get(COMPOSITE_SETTING_KEY) as typeof baseComposite
+    expect(restored.members).toEqual([{ sourceName: '甲', platform: 'tx' }])
+    expect(mocks.settings.get(UNDO_SETTING_KEY)).toBeNull()
+  })
+
+  it('健康账本记到假音频 ⇒ buildAdvice 提出 drop-member（周测两批都出货也一样）', async () => {
+    mocks.config.sources = [
+      { path: 'custom-sources/假音频源.js', name: '假音频源', priority: 1, enabled: true, pt: ['kw'] },
+    ]
+    mocks.settings.set(COMPOSITE_SETTING_KEY, {
+      ...baseComposite,
+      members: [{ sourceName: '假音频源', platform: 'kw' }],
+    })
+    twoRuns()
+    const row = (runAt: Date) => ({ runAt, source: '假音频源', platform: 'kw', outcome: 'ok', latencyMs: 100, reason: null })
+    mocks.prisma.sourceProbeResult.findMany.mockResolvedValue([
+      row(new Date(Date.UTC(2026, 9, 8))), row(new Date(Date.UTC(2026, 9, 1))),
+    ] as never)
+    sourceHealth.recordByte('假音频源', 'kw', 'fake', '疑似试听片段（adts-aac）：时长=12.5s 期望=251s')
+
+    const view = await buildAdvice()
+    const drop = view.suggestions.find(a => a.kind === 'drop-member')
+    expect(drop).toBeDefined()
+    expect(drop?.source).toBe('假音频源')
+    expect(drop?.platforms).toEqual(['kw'])
+    expect(drop?.evidence).toContain('假音频')
   })
 })

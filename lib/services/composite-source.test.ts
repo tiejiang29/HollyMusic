@@ -52,6 +52,14 @@ describe('复合源配置归一化', () => {
     ])
   })
 
+  it('成员上限 64：第 65 个被截掉，前 64 个顺序保持不变（顺序决定竞速波次）', () => {
+    const all = Array.from({ length: 65 }, (_, index) => ({ sourceName: `源${index}`, platform: 'kw' }))
+    const out = normalizeCompositeMembers(all)
+    expect(out).toHaveLength(64)
+    expect(out[0]).toEqual({ sourceName: '源0', platform: 'kw' })
+    expect(out[63]).toEqual({ sourceName: '源63', platform: 'kw' })
+  })
+
   it('越界参数夹到合法区间，解析/首块不会超过整链', () => {
     const settings = normalizeCompositeSettings({
       width: 99,

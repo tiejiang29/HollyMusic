@@ -61,7 +61,9 @@ export const DEFAULT_COMPOSITE_SETTINGS: CompositeSettings = {
 let settingsCache: CompositeSettings | null = null
 
 const VALID_PLATFORMS = new Set<SourceType>(['tx', 'wy', 'kw', 'kg', 'mg'])
-const MAX_MEMBERS = 64
+/** 聚合成员上限（源×平台）；周测建议加成员也按这个数封顶 */
+export const MAX_COMPOSITE_MEMBERS = 64
+const MAX_MEMBERS = MAX_COMPOSITE_MEMBERS
 
 export class CompositeSourceError extends Error {
   constructor(message: string, public readonly status = 400) {

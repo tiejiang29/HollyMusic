@@ -194,6 +194,8 @@ const ADVICE_KIND_LABEL: Record<SourceAdvice['kind'], string> = {
   'add-pt': '放回平台',
   'drop-pt': '摘掉平台',
   priority: '调整顺位',
+  'add-member': '加进聚合',
+  'drop-member': '移出聚合',
 }
 
 export function adviceKindLabel(kind: SourceAdvice['kind']): string {
@@ -279,7 +281,7 @@ export function SourcesPanel() {
   const handleApplyAdvice = async () => {
     const picked = advicePicked.slice()
     if (!picked.length) return
-    // 固化会真改 music-sources.json（pt 与 priority），所以要管理员看一眼摘要再点头
+    // 固化会真改 music-sources.json（pt 与 priority）与聚合成员，所以要管理员看一眼摘要再点头
     const list = (advice?.suggestions ?? []).filter(item => picked.includes(item.id))
     // 换行显式拼出来：这段文本要跨行，直接写在模板串里容易被工具重排成真的换行
     const lineBreak = String.fromCharCode(10)
