@@ -9,10 +9,11 @@ import { useLongPress } from '@/hooks/useLongPress'
 import { CoverImage } from './CoverImage'
 import { SourceBadge } from './SourceBadge'
 import { QualityBadge } from './QualityBadge'
-import { Play, Pause, Heart, MoreHorizontal, Download, Loader2, ArrowLeftRight, Check, ListPlus } from 'lucide-react'
+import { Play, Pause, Heart, MoreHorizontal, Download, Loader2, ArrowLeftRight, Check, ListPlus, Trash2 } from 'lucide-react'
 import { formatTime } from '@/lib/utils/format'
-import { resolveQuality } from '@/lib/quality-options'
+import { toast } from '@/lib/toast'
 import type { Track } from '@/lib/types/player'
+import { DownloadDialog } from './DownloadDialog'
 // ponytail: 与 SongContextMenu 同源引用 frontend 副本，保证 react-router context 一致
 import { AddToPlaylistDialog } from '../../frontend/src/components/playlists/AddToPlaylistDialog'
 
@@ -28,9 +29,11 @@ interface SongRowProps {
   selectionMode?: boolean
   selected?: boolean
   onToggleSelect?: (track: Track, index: number) => void
+  /** 播放历史页：该行对应的历史记录 id 与删除回调（传入时行内显示删除按钮） */
+  historyEntry?: { id: number; onRemove: (id: number) => Promise<void> }
 }
 
-export function SongRow({ track, queue, index, onToggleSource, rankMode, selectionMode, selected, onToggleSelect }: SongRowProps) {
+export function SongRow({ track, queue, index, onToggleSource, rankMode, selectionMode, selected, onToggleSelect, historyEntry }: SongRowProps) {
   const currentTrack = usePlayerStore(s => s.currentTrack)
   const isPlaying = usePlayerStore(s => s.isPlaying)
   const playTrack = usePlayerStore(s => s.playTrack)
@@ -40,6 +43,21 @@ export function SongRow({ track, queue, index, onToggleSource, rankMode, selecti
   const authenticated = useAuthStore(s => s.authenticated)
   const { download, downloading, error } = useDownload()
   const [addToPlOpen, setAddToPlOpen] = useState(false)
+  const [downloadOpen, setDownloadOpen] = useState(false)
+  const [removingHistory, setRemovingHistory] = useState(false)
+
+  const handleRemoveHistory = async () => {
+    if (!historyEntry || removingHistory) return
+    setRemovingHistory(true)
+    try {
+      await historyEntry.onRemove(historyEntry.id)
+      toast.success('已删除播放记录')
+    } catch {
+      toast.error('删除播放记录失败，请重试')
+    } finally {
+      setRemovingHistory(false)
+    }
+  }
 
   const isCurrent = currentTrack?.uid === track.uid
   const isCurrentPlaying = isCurrent && isPlaying
@@ -173,12 +191,7 @@ export function SongRow({ track, queue, index, onToggleSource, rankMode, selecti
 
       {authenticated && (
         <button
-          onClick={() =>
-            download({
-              uid: track.uid,
-              quality: resolveQuality(usePlayerStore.getState().quality, track.musicInfo.types),
-            })
-          }
+          onClick={() => setDownloadOpen(true)}
           disabled={downloading}
           // 与收藏按钮一致：移动端常显（触屏无 hover），桌面 hover 显现
           className={`shrink-0 p-1 transition pointer-coarse:p-3 pointer-coarse:-m-1.5 ${
@@ -187,6 +200,7 @@ export function SongRow({ track, queue, index, onToggleSource, rankMode, selecti
               : 'text-muted-foreground opacity-70 hover:text-foreground focus-visible:opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100'
           } disabled:opacity-100`}
           aria-label="下载"
+          aria-haspopup="dialog"
           title={downloading ? '下载中…' : (error ?? '下载')}
         >
           {downloading ? (
@@ -194,6 +208,18 @@ export function SongRow({ track, queue, index, onToggleSource, rankMode, selecti
           ) : (
             <Download className="h-4 w-4" />
           )}
+        </button>
+      )}
+
+      {historyEntry && (
+        <button
+          onClick={() => { void handleRemoveHistory() }}
+          disabled={removingHistory}
+          className="shrink-0 p-1 text-muted-foreground transition-colors hover:text-destructive disabled:opacity-50 pointer-coarse:p-3 pointer-coarse:-m-1.5"
+          aria-label={`删除 ${track.name} 的播放记录`}
+          title="删除此条播放记录"
+        >
+          {removingHistory ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
         </button>
       )}
 
@@ -216,6 +242,14 @@ export function SongRow({ track, queue, index, onToggleSource, rankMode, selecti
       </span>
 
       {addToPlOpen && <AddToPlaylistDialog uid={track.uid} onClose={() => setAddToPlOpen(false)} />}
+      {downloadOpen && authenticated && (
+        <DownloadDialog
+          key={track.uid}
+          track={track}
+          onClose={() => setDownloadOpen(false)}
+          onDownload={quality => download({ uid: track.uid, quality })}
+        />
+      )}
     </div>
   )
 }

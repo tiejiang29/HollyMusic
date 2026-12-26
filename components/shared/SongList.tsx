@@ -12,6 +12,8 @@ interface SongListProps {
   selectionMode?: boolean
   selectedUids?: Set<string>
   onToggleSelect?: (track: Track, index: number) => void
+  /** 播放历史页：每行的历史记录 id 与删除回调（行内显示删除按钮） */
+  history?: { entryIds: number[]; onRemove: (id: number) => Promise<void> }
 }
 
 export function SongList({
@@ -21,6 +23,7 @@ export function SongList({
   selectionMode,
   selectedUids,
   onToggleSelect,
+  history,
 }: SongListProps) {
   if (tracks.length === 0) return null
   return (
@@ -36,6 +39,7 @@ export function SongList({
           selectionMode={selectionMode}
           selected={selectionMode ? selectedUids?.has(t.uid) ?? false : undefined}
           onToggleSelect={onToggleSelect}
+          historyEntry={history ? { id: history.entryIds[i], onRemove: history.onRemove } : undefined}
         />
       ))}
     </div>
