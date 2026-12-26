@@ -252,7 +252,7 @@ export function QueuePanel() {
                   />
                 )}
                 <button
-                  onClick={() => (selecting ? toggleSelect(t) : playTrack(t, queue))}
+                  onClick={() => (selecting ? toggleSelect(t) : playTrack(t, queue, { queueIndex: i }))}
                   className="flex min-w-0 flex-1 items-center gap-3 text-left"
                 >
                   <CoverImage uid={t.uid} cacheKey={t.musicInfo.img} className="h-10 w-10" />

@@ -19,6 +19,7 @@ import { useFavoritesStore } from '@/lib/store/favorites-store'
 import { usePlayerStore } from '@/lib/store/player-store'
 import { useSearchStore } from '@/lib/store/search-store'
 import { useAuthStore } from '@/hooks/useAuth'
+import { usePlayerPersistence } from '@/hooks/usePlayerPersistence'
 import { HomePage } from './routes/HomePage'
 import { DiscoveryCollectionPage } from './routes/DiscoveryCollectionPage'
 import { RecommendedMusicPage } from './routes/RecommendedMusicPage'
@@ -47,6 +48,8 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false)
   // 播放引擎只创建一张原生 Audio；传给底栏与歌词详情共用同一分析对象。
   const [audioElement, setAudioElement] = useState<HTMLAudioElement | null>(null)
+  // 必须在登录确认后恢复，并先于下方退出登录的 clearQueue effect 注册清理
+  usePlayerPersistence()
 
   // 启动时获取会话状态
   useEffect(() => {

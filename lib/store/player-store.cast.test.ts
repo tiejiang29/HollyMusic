@@ -58,6 +58,7 @@ const view = (over: Partial<CastView> = {}): CastView => ({
 /** 每个用例从干净的播放状态起步（store 是模块级单例，不清会互相污染） */
 function resetState(tracks: Track[], currentIdx = 0) {
   usePlayerStore.setState({
+    navigation: null,
     queue: tracks,
     playNextQueue: [],
     isCurrentTempPlay: false,

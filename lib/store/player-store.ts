@@ -10,6 +10,9 @@
  * - `togglePlay / seek / next / previous / playTrack` 落到 `/api/speaker` 而不是音频引擎。
  * 连续播放（放完自动下一首）由**服务端看门狗**管：网页一隐藏，浏览器把计时器夹成一分钟
  * 才醒一次，那种亚分钟判据放不进标签页里（2026-10-08 实测）。
+ *
+ * 队列顺序由 lib/player-queue 的 PlaybackQueue 统一维护（navigation 字段），
+ * queue/playNextQueue/currentIndex/currentTrack/isCurrentTempPlay 是它的投影，供既有组件读取。
  */
 
 import { create } from 'zustand'
@@ -21,11 +24,22 @@ import { detectCodecCap, capQuality } from '@/lib/codec-support'
 import { reportPlay } from '@/lib/api/history'
 import { useAuthStore } from '@/hooks/useAuth'
 import { buildCastOrder, clampSpeakerVolume, syncCursorToUid, volumeSendDelayMs } from '@/lib/cast-queue'
+import { loadPlayerPreferences, playerPreferencesStorage, type PlaybackSession, type PlayerTabState } from '@/lib/player-storage'
+import {
+  confirmQueuePlayback, emptyPlaybackQueue, enqueueTrack, nextQueueEntry, playManualEntry,
+  previousQueueEntry, projectPlaybackQueue, removeManualEntry, removeQueueEntry,
+  restoreLegacyQueue, selectTrack, setQueueShuffle, type PlaybackQueue,
+} from '@/lib/player-queue'
 import {
   controlSpeaker as castControl, seekCast as castSeekApi, skipCast as castSkipApi,
   setSpeakerPlaybackVolume, startCast as speakerStartCast, stopCast as speakerStopCast, updateCastRest,
   type CastView,
 } from '@/lib/api/speaker'
+
+/** 原生元数据就绪前使用曲目信息，避免有已知时长却显示 0:00。 */
+function initialDuration(track: Track): number {
+  return Number.isFinite(track.duration) && track.duration > 0 ? track.duration : 0
+}
 
 /** 仅在已登录时上报播放历史，匿名跳过（/api/history 受保护） */
 function reportPlayIfAuthed(musicInfo: Track['musicInfo']) {
@@ -34,21 +48,10 @@ function reportPlayIfAuthed(musicInfo: Track['musicInfo']) {
   }
 }
 
-// ---- 音质偏好持久化（项目无 zustand persist，直接读写 localStorage）----
-const QUALITY_KEY = 'player:quality'
-const VALID_QUALITIES: QualityType[] = ['128k', '320k', 'flac', 'flac24bit']
-/** 默认音质（320k 平衡音质与带宽/缓存）；用户手动切换后以 localStorage 记忆为准 */
-const DEFAULT_QUALITY: QualityType = '320k'
-
 /** 可降级重试的浏览器 audio 错误码（MediaError）：3=DECODE 4=SRC_NOT_SUPPORTED。
  *  这两种通常是「浏览器解不了该格式」（典型：手机 WebView 解不了 FLAC），降一档换 MP3 即可播。
  *  用数字而非 MediaError 常量：store 模块 SSR 也会加载，Node 端无 MediaError 全局。 */
 const DEGRADABLE_ERR_CODES = new Set([3, 4])
-function loadStoredQuality(): QualityType {
-  if (typeof window === 'undefined') return DEFAULT_QUALITY
-  const q = window.localStorage.getItem(QUALITY_KEY) as QualityType | null
-  return q && VALID_QUALITIES.includes(q) ? q : DEFAULT_QUALITY
-}
 
 // ---- 投放（cast）：音量发送节流（句柄同样放模块级，不进 store）----
 // 一次 ubus 往返实测 0.34~0.46 秒，拖一格产生的中间值全发会排队并撞小米限流（70022）
@@ -81,8 +84,12 @@ let sleepTimerHandle: ReturnType<typeof setTimeout> | null = null
 const SLEEP_STEPS = [15, 30, 45, 60] // 分钟
 
 interface PlayerStore {
+  /** 当前已完成播放记录恢复的账号；仅内存，用于等待会话初始化。 */
+  restoredForUsername: string | null
   // 队列与当前
   queue: Track[]
+  /** 队列控制模块的会话状态；旧显示字段由它统一投影。 */
+  navigation: PlaybackQueue | null
   /** 手动插播队列（"下一首播放"插队头 / "加入队列"排队尾）。
    *  独立于主队列、优先于一切播放模式（对齐 Spotify "Next in queue" 与 LX tempPlayList）：
    *  随机/单曲循环都会先消费插播；播完即出队、不回流主队列；换列表播放时保留。 */
@@ -130,12 +137,16 @@ interface PlayerStore {
   isLyricsOpen: boolean
 
   // 核心动作
-  playTrack: (track: Track, queue?: Track[]) => Promise<void>
-  loadStreamUrl: (track: Track, forceQuality?: QualityType) => Promise<void>
+  playTrack: (track: Track, queue?: Track[], options?: { queueIndex?: number }) => Promise<void>
+  loadStreamUrl: (track: Track, forceQuality?: QualityType, options?: { startTime?: number; autoplay?: boolean }) => Promise<void>
+  /** 只恢复显示状态；用户点击播放时才加载音频，不计入一次新播放。 */
+  restorePlayback: (session: PlaybackSession | null) => void
   /** 通过 uid 反查并播放（分享链接 ?uid= 自动播放用） */
   playByUid: (uid: string) => Promise<void>
   togglePlay: () => void
   setIsPlaying: (v: boolean) => void
+  /** 音频真正开始输出后确认本次播放，进入可回退的历史记录。 */
+  markPlaybackStarted: () => void
   setCurrentTime: (t: number) => void
   setDuration: (d: number) => void
   setBufferProgress: (v: number | null) => void
@@ -169,6 +180,7 @@ interface PlayerStore {
 
   // 睡眠定时器
   cycleSleepTimer: () => void
+  setSleepTimer: (timer: PlayerTabState['sleepTimer']) => void
   clearSleepTimer: () => void
 
   // 投放到音箱
@@ -187,8 +199,29 @@ interface PlayerStore {
   castMove: (delta: 1 | -1) => Promise<void>
 }
 
-export const usePlayerStore = create<PlayerStore>((set, get) => ({
+export const usePlayerStore = create<PlayerStore>((set, get) => {
+  const navigation = () => {
+    const state = get()
+    return setQueueShuffle(state.navigation ?? restoreLegacyQueue(state, state.playbackMode), state.playbackMode === 'random')
+  }
+  const activate = async (next: PlaybackQueue) => {
+    const track = next.current?.entry.track
+    if (!track) return
+    // 同步切换队列与播放意图，使旧 Audio 事件立即失效，包括同曲的不同队列条目。
+    set({ ...projectPlaybackQueue(next), currentTime: 0, duration: initialDuration(track), urlFetchError: null })
+    if (get().cast) {
+      // 投放中点了别的歌 = 换投这一首（服务端重推一窗，本地照旧不出声）
+      await get().startCast(get().cast?.deviceID)
+      return
+    }
+    set({ isFetchingUrl: true })
+    await get().loadStreamUrl(track)
+    reportPlayIfAuthed(track.musicInfo)
+  }
+  return ({
+  restoredForUsername: null,
   queue: [],
+  navigation: null,
   playNextQueue: [],
   isCurrentTempPlay: false,
   currentIndex: -1,
@@ -201,10 +234,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   isPlaying: false,
   currentTime: 0,
   duration: 0,
-  volume: 0.8,
-  isMuted: false,
-  playbackMode: 'sequence',
-  quality: loadStoredQuality(),
+  ...loadPlayerPreferences(),
   effectiveQuality: null,
   codecCap: detectCodecCap(),
   bufferProgress: null,
@@ -218,29 +248,28 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   isQueueOpen: false,
   isLyricsOpen: false,
 
-  playTrack: async (track, newQueue) => {
-    if (newQueue && newQueue.length > 0) {
-      const idx = newQueue.findIndex(t => t.uid === track.uid)
-      set({ queue: newQueue, currentIndex: idx >= 0 ? idx : 0 })
-    } else {
-      const existing = get().queue.findIndex(t => t.uid === track.uid)
-      if (existing >= 0) {
-        set({ currentIndex: existing })
-      } else {
-        set(s => ({ queue: [...s.queue, track], currentIndex: s.queue.length }))
-      }
-    }
-    set({ currentTrack: track, isCurrentTempPlay: false, currentTime: 0, duration: 0, urlFetchError: null })
-    if (get().cast) {
-      // 投放中点了别的歌 = 换投这一首（服务端重推一窗，本地照旧不出声）
-      await get().startCast(get().cast?.deviceID)
-      return
-    }
-    await get().loadStreamUrl(track)
-    reportPlayIfAuthed(track.musicInfo)
+  playTrack: async (track, newQueue, options) => {
+    await activate(selectTrack(navigation(), track, newQueue, options?.queueIndex))
   },
 
-  loadStreamUrl: async (track, forceQuality?) => {
+  restorePlayback: (session) => {
+    get().clearQueue()
+    if (!session) return
+    const next = setQueueShuffle(session.navigation ?? restoreLegacyQueue(session, get().playbackMode), get().playbackMode === 'random')
+    set({
+      ...projectPlaybackQueue(next),
+      currentTime: session.currentTime,
+      duration: next.current ? initialDuration(next.current.entry.track) : 0,
+      isPlaying: false,
+      streamUrl: null,
+      effectiveQuality: null,
+      bufferProgress: null,
+      urlFetchError: null,
+      pendingResumeSec: session.currentTime > 1 ? session.currentTime : null,
+    })
+  },
+
+  loadStreamUrl: async (track, forceQuality?, options?) => {
     // 投放态：声音在音箱那边，本地引擎一个字节都不拉
     // （这一条护栏同时让"换曲/切音质就 load"的所有路径自动静音，不必逐个改调用方）
     if (get().cast) return
@@ -251,12 +280,16 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     //          避免对不支持 FLAC 的浏览器反复请求 FLAC。
     const resolved = forceQuality ?? resolveQuality(get().quality, track.musicInfo.types)
     const eff = capQuality(resolved, get().codecCap)
+    const startTime = options?.startTime
     set({
       streamUrl: buildAudioUrl(track.uid, eff),
       effectiveQuality: eff,
       isFetchingUrl: false,
-      isPlaying: true,
+      isPlaying: options?.autoplay ?? true,
       bufferProgress: null,
+      ...(startTime !== undefined
+        ? { currentTime: startTime, pendingResumeSec: startTime > 1 ? startTime : null }
+        : {}),
     })
   },
   playByUid: async (uid) => {
@@ -273,18 +306,43 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         .catch(err => set({ urlFetchError: errMessageOf(err) }))
       return
     }
-    console.log('[diag] togglePlay, isPlaying=', get().isPlaying)
-    set(cur => (cur.currentTrack ? { isPlaying: !cur.isPlaying } : {}))
+    if (!s.currentTrack) return
+    if (!s.isPlaying) {
+      // 刷新恢复后只有显示状态（streamUrl 为空）：点播放时再加载音频，并从恢复的位置开始
+      if (!s.streamUrl && !s.isFetchingUrl) {
+        void get().loadStreamUrl(s.currentTrack, undefined, { startTime: s.currentTime, autoplay: true })
+        return
+      }
+      set({ isPlaying: true })
+      return
+    }
+    set({ isPlaying: false })
   },
   // 不在此处重置 errorRetryCount：解码失败常是「播一瞬间就挂」，play 事件已触发会把计数清零，
   // 导致连续失败上限永远达不到 → 无限循环跳歌。改由 setCurrentTime 在播放稳定(>5s)时重置。
-  setIsPlaying: (v) => set(v ? { isPlaying: true } : { isPlaying: false }),
+  setIsPlaying: (v) => {
+    const s = get()
+    if (!v || !s.currentTrack) { set({ isPlaying: false }); return }
+    // 媒体会话/锁屏点播放也走这里：恢复态还没有音频源时按当前位置加载
+    if (!s.streamUrl && !s.isFetchingUrl) {
+      void get().loadStreamUrl(s.currentTrack, undefined, { startTime: s.currentTime, autoplay: true })
+      return
+    }
+    set({ isPlaying: true })
+  },
+  markPlaybackStarted: () => {
+    const current = navigation()
+    const confirmed = confirmQueuePlayback(current)
+    if (confirmed !== get().navigation) set({ navigation: confirmed })
+  },
   setCurrentTime: (t) => set(s => {
     // 播放超过 5 秒视为「播放稳定」，重置连续失败计数（区分「真失败」与「稳定播放」）
     if (t > 5 && s.errorRetryCount > 0) return { currentTime: t, errorRetryCount: 0 }
     return { currentTime: t }
   }),
-  setDuration: (d) => set({ duration: d }),
+  setDuration: (d) => {
+    if (Number.isFinite(d) && d > 0) set({ duration: d })
+  },
   setBufferProgress: (v) => set({ bufferProgress: v }),
   handleTrackError: (msg, errCode?) => {
     // 解码/格式不支持 → 仅对当前这首歌降一档重试（手机 WebView 常解不了 FLAC，降到 MP3 即可播）。
@@ -300,7 +358,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
         console.warn(
           `[player] 解码失败(err=${errCode})，${effectiveQuality} → ${lower} 降级重试：${currentTrack.name}`
         )
-        get().loadStreamUrl(currentTrack, lower)
+        void get().loadStreamUrl(currentTrack, lower, { startTime: get().currentTime, autoplay: get().isPlaying })
         return
       }
     }
@@ -334,67 +392,47 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     }
     set(cur => ({ currentTime: t, seekTarget: t, seekNonce: cur.seekNonce + 1 }))
   },
-  setVolume: (v) => set({ volume: Math.max(0, Math.min(1, v)), isMuted: false }),
+  setVolume: (v) => { if (Number.isFinite(v)) set({ volume: Math.max(0, Math.min(1, v)), isMuted: false }) },
   toggleMute: () => set(s => ({ isMuted: !s.isMuted })),
-  cyclePlaybackMode: () =>
-    set(s => {
-      const modes: PlaybackMode[] = ['sequence', 'loop', 'random']
-      const i = modes.indexOf(s.playbackMode)
-      return { playbackMode: modes[(i + 1) % modes.length] }
-    }),
-  setPlaybackMode: (m) => set({ playbackMode: m }),
+  setPlaybackMode: (m) => set({ playbackMode: m, navigation: setQueueShuffle(navigation(), m === 'random') }),
+  cyclePlaybackMode: () => {
+    const modes: PlaybackMode[] = ['sequence', 'loop', 'random']
+    get().setPlaybackMode(modes[(modes.indexOf(get().playbackMode) + 1) % modes.length])
+  },
   setQuality: (q) => {
-    if (typeof window !== 'undefined') window.localStorage.setItem(QUALITY_KEY, q)
     set({ quality: q })
-    // 切音质需重建 streamUrl（不同音质独立缓存键）
-    const { currentTrack } = get()
-    if (currentTrack) get().loadStreamUrl(currentTrack)
+    // 切音质需重建 streamUrl（不同音质独立缓存键）；保留当前进度与播放/暂停状态
+    const { currentTrack, streamUrl, currentTime, isPlaying } = get()
+    if (currentTrack && streamUrl) {
+      void get().loadStreamUrl(currentTrack, undefined, { startTime: currentTime, autoplay: isPlaying })
+    }
   },
 
   next: () => {
     if (get().cast) { void get().castMove(1); return }
-    // 插播队列优先：手动点"下一首"也先播"下一首播放"插进来的歌（Spotify 同款）
-    if (get().playNextQueue.length > 0) {
-      get().playFromPlayNext(0)
-      return
-    }
-    const { queue, currentIndex, playbackMode } = get()
-    if (queue.length === 0) return
-    let nextIndex: number
-    if (playbackMode === 'random' && queue.length > 1) {
-      nextIndex = Math.floor(Math.random() * queue.length)
-      if (nextIndex === currentIndex) nextIndex = (nextIndex + 1) % queue.length
-    } else {
-      nextIndex = (currentIndex + 1) % queue.length
-    }
-    const track = queue[nextIndex]
-    set({ currentIndex: nextIndex, currentTrack: track, isCurrentTempPlay: false, currentTime: 0, duration: 0 })
-    get().loadStreamUrl(track)
-    reportPlayIfAuthed(track.musicInfo)
+    const current = navigation()
+    const next = nextQueueEntry(current)
+    if (next !== current) void activate(next)
   },
 
   previous: () => {
-    const { queue, currentIndex, currentTime, isCurrentTempPlay, cast } = get()
+    const { currentTrack, currentTime, cast } = get()
     if (cast) {
       // 与本地一致：已经播过 3 秒的"上一首"是回到当前这首的开头，不是换歌
       if (currentTime > 3) { get().seek(0); return }
       void get().castMove(-1)
       return
     }
-    if (queue.length === 0) return
+    if (!currentTrack) return
     if (currentTime > 3) {
       get().seek(0)
       return
     }
-    // 插播中按上一首：回到主队列冻结游标处（插播前刚播的那首，LX 同款）
-    const prevIndex = isCurrentTempPlay
-      ? currentIndex
-      : (currentIndex - 1 + queue.length) % queue.length
-    if (prevIndex < 0 || prevIndex >= queue.length) return
-    const track = queue[prevIndex]
-    set({ currentIndex: prevIndex, currentTrack: track, isCurrentTempPlay: false, currentTime: 0, duration: 0 })
-    get().loadStreamUrl(track)
-    reportPlayIfAuthed(track.musicInfo)
+    // 插播/随机历史都交给队列模块：没有历史时只回到开头，不会随机或循环到队尾
+    const current = navigation()
+    const previous = previousQueueEntry(current)
+    if (previous === current) get().seek(0)
+    else void activate(previous)
   },
 
   handleTrackEnd: () => {
@@ -423,71 +461,59 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
   /** 加入队列（Play Later 语义）：排到插播队列末尾，整体优先于主队列剩余歌曲。
    *  允许重复入队（Spotify/Apple/LX 一致），不做 uid 去重——去重会让列表内已存在的歌静默失效。 */
   addToQueue: (track) => {
-    set(s => ({ playNextQueue: [...s.playNextQueue, track] }))
+    set(projectPlaybackQueue(enqueueTrack(navigation(), track, false)))
     get().syncCastOrder()
     // 播放器空闲时直接开播用户刚操作的这首（LX addTempPlayList 同款）
     if (!get().currentTrack) get().playFromPlayNext(get().playNextQueue.length - 1)
   },
   /** 下一首播放（Play Next 语义）：插到插播队列最前，后点的先播（Apple 同款） */
   addNext: (track) => {
-    set(s => ({ playNextQueue: [track, ...s.playNextQueue] }))
+    set(projectPlaybackQueue(enqueueTrack(navigation(), track, true)))
     get().syncCastOrder()
     if (!get().currentTrack) get().playFromPlayNext(0)
   },
   removeFromPlayNext: (index) => {
-    set(s => ({ playNextQueue: s.playNextQueue.filter((_, i) => i !== index) }))
+    set(projectPlaybackQueue(removeManualEntry(navigation(), index)))
     get().syncCastOrder()
   },
   clearPlayNext: () => {
-    set({ playNextQueue: [] })
+    set(projectPlaybackQueue({ ...navigation(), manual: [] }))
     get().syncCastOrder()
   },
   playFromPlayNext: (index) => {
-    const { playNextQueue } = get()
-    const track = playNextQueue[index]
-    if (!track) return
-    // 主队列 currentIndex 冻结不动：插播消费完毕后 next() 从冻结位置继续主队列
-    set({
-      playNextQueue: playNextQueue.filter((_, i) => i !== index),
-      currentTrack: track,
-      isCurrentTempPlay: true,
-      currentTime: 0,
-      duration: 0,
-    })
-    get().loadStreamUrl(track)
-    reportPlayIfAuthed(track.musicInfo)
+    const current = navigation()
+    const next = playManualEntry(current, index)
+    if (next === current) return
+    void activate(next)
     get().syncCastOrder()
   },
-  removeFromQueue: (index) =>
-    set(s => {
-      if (index < 0 || index >= s.queue.length) return {}
-      const newQueue = s.queue.filter((_, i) => i !== index)
-      if (index < s.currentIndex) {
-        return { queue: newQueue, currentIndex: s.currentIndex - 1 }
-      }
-      if (index === s.currentIndex) {
-        // 插播期间移除的是主队列冻结游标处的歌（并非正在播的曲）：只回退游标，不打断插播
-        if (s.isCurrentTempPlay) {
-          return { queue: newQueue, currentIndex: s.currentIndex - 1 }
-        }
-        // 移除当前曲目：清空播放状态（顺带修预存 bug——原实现留下指向已移除曲目的 streamUrl）
-        return {
-          queue: newQueue,
-          currentIndex: -1,
-          currentTrack: null,
-          effectiveQuality: null,
-          streamUrl: null,
-          isPlaying: false,
-          bufferProgress: null,
-        }
-      }
-      return { queue: newQueue }
-    }),
+  removeFromQueue: (index) => {
+    const current = navigation()
+    const next = removeQueueEntry(current, index)
+    if (next === current) return
+    if (current.current && !next.current) {
+      // 移除当前曲目：清空播放状态（顺带修预存 bug——原实现留下指向已移除曲目的 streamUrl）
+      set({
+        ...projectPlaybackQueue(next),
+        effectiveQuality: null,
+        streamUrl: null,
+        isPlaying: false,
+        isFetchingUrl: false,
+        bufferProgress: null,
+        currentTime: 0,
+        duration: 0,
+      })
+    } else {
+      set(projectPlaybackQueue(next))
+    }
+    get().syncCastOrder()
+  },
   clearQueue: () => {
     // 清空队列 = 投放也该退出（不接着放本地，因为用户本意就是"都别播了"）
     if (get().cast) void get().exitCast(false)
     set({
       queue: [],
+      navigation: emptyPlaybackQueue(get().playbackMode === 'random'),
       playNextQueue: [],
       isCurrentTempPlay: false,
       currentIndex: -1,
@@ -555,7 +581,11 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     // 设备自己播到下一首了：把界面游标挪过去（封面/歌词/队列高亮都跟着走）
     if (s.currentTrack?.uid !== view.uid) {
       const synced = syncCursorToUid(snapshotOf(s), view.uid)
-      if (synced) Object.assign(patch, synced)
+      if (synced) {
+        Object.assign(patch, synced)
+        // 服务端游标推进后本地导航会话已过期，后续操作按投影字段重建
+        patch.navigation = null
+      }
     }
     set(patch as never)
   },
@@ -621,9 +651,10 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
           currentTrack: target.track,
           isCurrentTempPlay: true,
           currentTime: 0,
+          navigation: null,
         }))
       } else {
-        set({ currentTrack: target.track, currentIndex: target.index, currentTime: 0, isCurrentTempPlay: false })
+        set({ currentTrack: target.track, currentIndex: target.index, currentTime: 0, isCurrentTempPlay: false, navigation: null })
       }
       await get().startCast(s.cast.deviceID)
       return
@@ -650,23 +681,29 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
       : SLEEP_STEPS.indexOf(cur.minutes) >= SLEEP_STEPS.length - 1
         ? null
         : SLEEP_STEPS[SLEEP_STEPS.indexOf(cur.minutes) + 1]
+    get().setSleepTimer(nextMinutes === null ? null : { minutes: nextMinutes, expiresAt: Date.now() + nextMinutes * 60_000 })
+  },
+  setSleepTimer: (timer) => {
     if (sleepTimerHandle) { clearTimeout(sleepTimerHandle); sleepTimerHandle = null }
-    if (nextMinutes === null) {
-      set({ sleepTimer: null })
-      return
-    }
-    const ms = nextMinutes * 60_000
+    if (!timer) { set({ sleepTimer: null }); return }
+    if (timer.expiresAt <= Date.now()) { set({ sleepTimer: null }); return }
     sleepTimerHandle = setTimeout(() => {
       // 走 togglePlay 而不是直接翻 isPlaying：投放态下那才会真的把音箱暂停
       const st = usePlayerStore.getState()
       if (st.isPlaying) st.togglePlay()
       usePlayerStore.setState({ sleepTimer: null })
       sleepTimerHandle = null
-    }, ms)
-    set({ sleepTimer: { minutes: nextMinutes, expiresAt: Date.now() + ms } })
+    }, timer.expiresAt - Date.now())
+    set({ sleepTimer: timer })
   },
-  clearSleepTimer: () => {
-    if (sleepTimerHandle) { clearTimeout(sleepTimerHandle); sleepTimerHandle = null }
-    set({ sleepTimer: null })
-  },
-}))
+  clearSleepTimer: () => get().setSleepTimer(null),
+  })
+})
+
+// 高频播放进度不触发偏好写入；字段白名单也避免把瞬时状态持久化。
+usePlayerStore.subscribe((state, previous) => {
+  if (state.volume === previous.volume && state.isMuted === previous.isMuted
+    && state.playbackMode === previous.playbackMode && state.quality === previous.quality) return
+  const { volume, isMuted, playbackMode, quality } = state
+  playerPreferencesStorage.write({ volume, isMuted, playbackMode, quality })
+})

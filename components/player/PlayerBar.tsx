@@ -54,6 +54,10 @@ export function PlayerBar({ audio, onAudioElement }: PlayerBarProps) {
       const s = usePlayerStore.getState()
       if (!s.cast) s.setIsPlaying(p)
     },
+    onPlaybackStarted: () => {
+      const s = usePlayerStore.getState()
+      if (!s.cast) s.markPlaybackStarted()
+    },
     onEnd: () => {
       const s = usePlayerStore.getState()
       if (!s.cast) s.handleTrackEnd()
@@ -80,16 +84,11 @@ export function PlayerBar({ audio, onAudioElement }: PlayerBarProps) {
     if (!streamUrl || casting) return
     loadSeqRef.current++
     skipNextPlayPauseRef.current = true // 切歌引起的 isPlaying 变化由 load 接管
-    void load(streamUrl, usePlayerStore.getState().isPlaying).then(() => {
-      // 退出投放回来时带着"从这一秒接着放"的意图：必须等 load 完再跳，
-      // 否则 readyState=0 时设 currentTime 会被浏览器拒绝，位置就丢了
-      const resume = usePlayerStore.getState().pendingResumeSec
-      if (resume != null && resume > 1) {
-        usePlayerStore.setState({ pendingResumeSec: null })
-        seek(resume)
-      }
-    })
-  }, [streamUrl, casting, load, seek])
+    // 退出投放/刷新恢复带过来的位置：交给引擎在元数据就绪后定位，避免 readyState=0 时丢失
+    const resume = usePlayerStore.getState().pendingResumeSec
+    if (resume != null && resume > 1) usePlayerStore.setState({ pendingResumeSec: null })
+    void load(streamUrl, usePlayerStore.getState().isPlaying, resume ?? 0)
+  }, [streamUrl, casting, load])
 
   // isPlaying 变化 → 播放/暂停
   useEffect(() => {
