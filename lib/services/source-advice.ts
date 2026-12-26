@@ -24,6 +24,11 @@
  * **一个源的一个方向算一条建议**（面板一行一个勾）：一次常同时出三四个平台，逐平台成行会把
  * 卡片撑成一堵墙，而它们的证据强度是一样的。合并的只是点击次数 —— 每个平台的出货数字仍各自
  * 留在 evidence 里，不糊成一句笼话。
+ *
+ * 顺位建议（2026-12-26 重写）：两批合计算 ok/effective，用 Wilson 置信下界作可信出货率 `score`，
+ * 第一排序键是「稳定平台数」（跨两批有效 ≥2 且出货率 ≥0.5 的平台数）；只在差异明显时换位
+ * （stablePt 相同且 score 差 <0.1 保持原相对顺序），单次最多调 4 个源、单个位移 ≤4，
+ * 且只接受置换环（改完顺位仍唯一）。输出顺序：平台/成员建议一组在前，顺位建议单独一组排最后。
  */
 import { logger } from '@/lib/logger'
 import { readSetting, writeSetting } from '@/lib/services/app-setting'
@@ -92,6 +97,37 @@ const median = (values: number[]): number | null => {
   if (!values.length) return null
   const sorted = [...values].sort((a, b) => a - b)
   return Math.round(sorted[Math.floor((sorted.length - 1) / 2)])
+}
+
+// ---------------------------------------------------------------------------
+// 顺位建议的保守约束（2026-12-26 定，宁可不调也别一次大洗牌把人工基线清空）
+// ---------------------------------------------------------------------------
+
+/** Wilson 置信下界用的 z：80% 置信度 */
+export const PRIORITY_WILSON_Z = 1.28
+/** 参与顺位排序的最低有效样本（两批合计 ok+bad）；不足 4 的源原位不动 */
+export const PRIORITY_MIN_EFFECTIVE = 4
+/** 单平台两批合计有效样本 ≥2 且出货率 ≥0.5 才算「稳定平台」 */
+const PRIORITY_STABLE_MIN_SAMPLES = 2
+const PRIORITY_STABLE_MIN_RATE = 0.5
+/** stablePt 相同且 Wilson 下界差 < 0.1：视为打平，保留原相对顺序（减少无意义抖动） */
+const PRIORITY_SCORE_EPSILON = 0.1
+/** 单次最多调整几个源的顺位、单个源一次最多挪几位 */
+export const PRIORITY_MAX_MOVED = 4
+export const PRIORITY_MAX_DISPLACEMENT = 4
+
+/**
+ * 二项分布的 Wilson 置信下界：小样本 1/1 不会压过 10/10，
+ * 也不会因为样本少就把一个没出过货的源算成"接近满分"。
+ */
+export function wilsonLowerBound(ok: number, total: number, z = PRIORITY_WILSON_Z): number {
+  if (!(total > 0)) return 0
+  const p = Math.min(1, Math.max(0, ok / total))
+  const z2 = z * z
+  const denom = 1 + z2 / total
+  const center = p + z2 / (2 * total)
+  const margin = z * Math.sqrt((p * (1 - p) + z2 / (4 * total)) / total)
+  return Math.max(0, (center - margin) / denom)
 }
 
 /** 一格的说法："2/2 出货，中位 340ms"；拿不到格就说"没测过" */
@@ -277,48 +313,166 @@ export function computeAdvice(rows: AdviceRow[], batches: ProbeBatch[], ctx: Adv
 
   // priority 是**全局顺位**（瀑布按它排一次，再按平台筛），所以只能有一套建议。
   // 真数据上踩过：按平台各算一份时，同一个源在酷我被提到 1、在腾讯被压到 6，勾两条就互相覆盖。
+  //
+  // 2026-12-26 重写：旧算法按「出货批数（布尔）→ 平台数 → 延迟」排，把"跨批出现过一次"
+  // 看得比成功率和覆盖面还重（实测：10/10 五平台的源排在 5/20 的源后面）。现在：
+  // - 每个源两批合计算 ok/effective，用 Wilson 置信下界作可信出货率 score（1/1 压不过 10/10）；
+  // - stablePt = 两批合计有效样本 ≥2 且出货率 ≥0.5 的平台数，作为第一排序键；
+  // - 只在差异明显时换位，单次最多调 4 个源、单个位移 ≤4，且只接受"置换环"（改完顺位仍唯一）。
   if (!prev) return out
   const batchList = [latest, prev]
-  const ranked = rows
-    .map(row => {
-      const cells = batchList.flatMap(b =>
-        PLATFORMS.map(p => b.cells.get(probeCellKey(row.name, p))).filter((c): c is ProbeBatchCell => !!c))
-      const perBatch = batchList.map(b =>
-        PLATFORMS.some(p => (b.cells.get(probeCellKey(row.name, p))?.okCount ?? 0) > 0))
-      const okPlatforms = new Set(batchList.flatMap(b => PLATFORMS.filter(p => (b.cells.get(probeCellKey(row.name, p))?.okCount ?? 0) > 0)))
-      return {
-        row,
-        measured: cells.length > 0,
-        okBatches: perBatch.filter(Boolean).length,
-        okPlatforms: okPlatforms.size,
-        latency: median(cells.flatMap(c => c.latencies)),
-        samples: cells.reduce((sum, c) => sum + c.samples, 0),
-        okSamples: cells.reduce((sum, c) => sum + c.okCount, 0),
+  const measured = rows.map(row => {
+    let ok = 0
+    let effective = 0
+    const latencies: number[] = []
+    let batchesWithData = 0
+    for (const b of batchList) {
+      let hasCell = false
+      for (const platform of PLATFORMS) {
+        const c = b.cells.get(probeCellKey(row.name, platform))
+        if (!c) continue
+        hasCell = true
+        ok += c.okCount
+        effective += c.okCount + c.badCount
+        latencies.push(...c.latencies)
       }
-    })
-    .filter(entry => entry.measured)
-  if (ranked.length >= 2) {
-    const slots = ranked.map(r => r.row.priority).sort((x, y) => x - y)
+      if (hasCell) batchesWithData++
+    }
+    let stablePt = 0
+    for (const platform of PLATFORMS) {
+      let pOk = 0
+      let pEff = 0
+      for (const b of batchList) {
+        const c = b.cells.get(probeCellKey(row.name, platform))
+        if (!c) continue
+        pOk += c.okCount
+        pEff += c.okCount + c.badCount
+      }
+      if (pEff >= PRIORITY_STABLE_MIN_SAMPLES && pOk / pEff >= PRIORITY_STABLE_MIN_RATE) stablePt++
+    }
+    return {
+      row,
+      ok,
+      effective,
+      score: wilsonLowerBound(ok, effective),
+      stablePt,
+      latency: median(latencies),
+      batchesWithData,
+    }
+  }).filter(entry => entry.effective >= PRIORITY_MIN_EFFECTIVE)
+
+  if (measured.length >= 2) {
+    const currentOrder = [...measured].sort((x, y) => x.row.priority - y.row.priority || x.row.name.localeCompare(y.row.name))
+    const slots = currentOrder.map(entry => entry.row.priority)
     // 有重复值说明这份配置的顺序本身就说不清，那就别重排
     if (new Set(slots).size === slots.length) {
-      ranked.sort((x, y) => y.okBatches - x.okBatches
-        || y.okPlatforms - x.okPlatforms
+      // 先严格按 stablePt → score → 出货量 → 延迟 → 原顺位排（比较函数必须可传递）
+      const byScore = [...measured].sort((x, y) => y.stablePt - x.stablePt
+        || y.score - x.score
+        || y.ok - x.ok
         || (x.latency ?? Number.MAX_SAFE_INTEGER) - (y.latency ?? Number.MAX_SAFE_INTEGER)
         || x.row.priority - y.row.priority
         || x.row.name.localeCompare(y.row.name))
-      ranked.forEach((entry, index) => {
-        if (entry.row.priority === slots[index]) return
-        out.push({
-          id: `priority:${entry.row.path}`, kind: 'priority', path: entry.row.path, source: entry.row.name, platforms: [],
-          action: `全局顺位 ${entry.row.priority} → ${slots[index]}`,
-          evidence: `两批合计 ${entry.okSamples}/${entry.samples} 出货、能出 ${entry.okPlatforms} 个平台`
-            + `${entry.latency !== null ? `，中位 ${entry.latency}ms` : ''}（${ranked.length} 个有实测的源一起排；没实测过的源不参与也不动）`,
-          patch: { priority: slots[index] },
-        })
-      })
+      // 差异不明显时不换位：同一 stablePt 里与档首分数差 <0.1 的一串算同一档，档内按原顺位排
+      // （保持人工基线的相对顺序，减少无意义抖动）。不能把 epsilon 写进比较函数——会破坏传递性。
+      const desiredOrder: typeof measured = []
+      let block: typeof measured = []
+      const flushBlock = () => {
+        if (!block.length) return
+        block.sort((x, y) => x.row.priority - y.row.priority || x.row.name.localeCompare(y.row.name))
+        desiredOrder.push(...block)
+        block = []
+      }
+      for (const entry of byScore) {
+        const anchor = block[0]
+        if (anchor && anchor.stablePt === entry.stablePt && anchor.score - entry.score < PRIORITY_SCORE_EPSILON) {
+          block.push(entry)
+        } else {
+          flushBlock()
+          block.push(entry)
+        }
+      }
+      flushBlock()
+      const desiredIndex = new Map<string, number>()
+      desiredOrder.forEach((entry, i) => desiredIndex.set(entry.row.path, i))
+      // 置换环：i → 这个位置上的源该去的名次。环内成员的槽位集合是封闭的，只接受整环
+      // 就能保证改完顺位仍然唯一、不会和没动的源撞号。
+      const visited = new Set<number>()
+      const cycles: { members: number[]; maxDisp: number; weight: number }[] = []
+      for (let i = 0; i < currentOrder.length; i++) {
+        if (visited.has(i)) continue
+        const members: number[] = []
+        let j = i
+        while (!visited.has(j)) {
+          visited.add(j)
+          members.push(j)
+          j = desiredIndex.get(currentOrder[j].row.path)!
+        }
+        if (members.length < 2) continue
+        let maxDisp = 0
+        let weight = 0
+        for (const idx of members) {
+          const disp = Math.abs(desiredIndex.get(currentOrder[idx].row.path)! - idx)
+          maxDisp = Math.max(maxDisp, disp)
+          weight += disp
+        }
+        cycles.push({ members, maxDisp, weight })
+      }
+      // 依据最强的环先接受；超过「最多调 4 个源 / 单个位移 ≤4」的整环跳过，原位不动
+      cycles.sort((x, y) => y.weight - x.weight || y.members.length - x.members.length)
+      let movedBudget = PRIORITY_MAX_MOVED
+      const accepted: typeof cycles = []
+      for (const cycle of cycles) {
+        if (cycle.members.length > movedBudget) continue
+        if (cycle.maxDisp > PRIORITY_MAX_DISPLACEMENT) continue
+        accepted.push(cycle)
+        movedBudget -= cycle.members.length
+      }
+      for (const cycle of accepted) {
+        for (const idx of cycle.members) {
+          const entry = currentOrder[idx]
+          const target = slots[desiredIndex.get(entry.row.path)!]
+          if (entry.row.priority === target) continue
+          out.push({
+            id: `priority:${entry.row.path}`, kind: 'priority', path: entry.row.path, source: entry.row.name, platforms: [],
+            action: `全局顺位 ${entry.row.priority} → ${target}`,
+            evidence: `两批 ${entry.ok}/${entry.effective} 出货（有效 ${entry.effective}），稳定平台 ${entry.stablePt} 个，score ${entry.score.toFixed(2)}`
+              + `${entry.latency !== null ? `，中位 ${entry.latency}ms` : ''}`
+              + `${entry.batchesWithData < 2 ? '，仅一批有数据' : ''}`
+              + `（${measured.length} 个有实测的源一起排；单次最多调 ${PRIORITY_MAX_MOVED} 个源、单个位移 ≤${PRIORITY_MAX_DISPLACEMENT} 位）`,
+            patch: { priority: target },
+          })
+        }
+      }
     }
   }
-  return out
+  return sortAdvice(out)
+}
+
+/** 建议类型在列表里的分组顺序：平台/成员建议在前，顺位建议单独成组排最后 */
+const ADVICE_KIND_ORDER: Record<Exclude<AdviceKind, 'priority'>, number> = {
+  'add-pt': 0,
+  'drop-pt': 1,
+  'drop-member': 2,
+  'add-member': 3,
+}
+
+/**
+ * 排序输出：平台/成员建议一组（按类型：放回平台 → 摘掉平台 → 摘掉成员 → 加进成员，
+ * 同类型保持原顺序），顺位建议单独一组排最后（组内按调整后的顺位从高到低）。
+ * 面板据此分组展示、各自全选。
+ */
+export function sortAdvice(list: Advice[]): Advice[] {
+  return [...list].sort((a, b) => {
+    const aPriority = a.kind === 'priority'
+    const bPriority = b.kind === 'priority'
+    if (aPriority !== bPriority) return aPriority ? 1 : -1
+    if (aPriority && bPriority) {
+      return (a.patch.priority ?? Number.MAX_SAFE_INTEGER) - (b.patch.priority ?? Number.MAX_SAFE_INTEGER)
+        || a.source.localeCompare(b.source)
+    }
+    return ADVICE_KIND_ORDER[a.kind as Exclude<AdviceKind, 'priority'>] - ADVICE_KIND_ORDER[b.kind as Exclude<AdviceKind, 'priority'>]
+  })
 }
 
 export interface AdviceView {

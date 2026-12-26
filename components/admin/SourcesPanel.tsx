@@ -212,6 +212,34 @@ export function adviceSelectionAfterToggleAll(picked: string[], suggestions: Sou
   return ids.length > 0 && ids.every(id => picked.includes(id)) ? [] : ids
 }
 
+/** 面板分组：平台/成员建议一组、顺位建议单独一组（后端已分别排好序，这里只按类型拆开） */
+export interface AdviceGroup {
+  key: 'other' | 'priority'
+  label: string
+  items: SourceAdvice[]
+}
+
+export function splitAdviceGroups(suggestions: SourceAdvice[]): AdviceGroup[] {
+  const others = suggestions.filter(item => item.kind !== 'priority')
+  const priority = suggestions.filter(item => item.kind === 'priority')
+  const groups: AdviceGroup[] = []
+  if (others.length > 0) groups.push({ key: 'other', label: '平台与聚合成员建议', items: others })
+  if (priority.length > 0) groups.push({ key: 'priority', label: '顺位调整建议', items: priority })
+  return groups
+}
+
+/** 只切换某一组的全选：已全选 → 只去掉这组；未全选 → 把这组补满，不动另一组的勾选 */
+export function adviceSelectionAfterToggleGroup(picked: string[], group: SourceAdvice[]): string[] {
+  const ids = group.map(item => item.id)
+  if (ids.length === 0) return picked
+  if (ids.every(id => picked.includes(id))) {
+    const drop = new Set(ids)
+    return picked.filter(id => !drop.has(id))
+  }
+  const pickedSet = new Set(picked)
+  return [...picked, ...ids.filter(id => !pickedSet.has(id))]
+}
+
 export function SourcesPanel() {
   const [sources, setSources] = useState<AdminSource[]>([])
   const [loading, setLoading] = useState(true)
@@ -273,6 +301,10 @@ export function SourcesPanel() {
 
   const toggleAllAdvice = () => {
     setAdvicePicked(prev => adviceSelectionAfterToggleAll(prev, advice?.suggestions ?? []))
+  }
+
+  const toggleAdviceGroup = (items: SourceAdvice[]) => {
+    setAdvicePicked(prev => adviceSelectionAfterToggleGroup(prev, items))
   }
 
   const allAdviceSelected = !!advice && advice.suggestions.length > 0
@@ -507,8 +539,8 @@ export function SourcesPanel() {
               <Lightbulb className="h-4 w-4 text-primary" />
               <span className="text-sm font-medium">周测建议</span>
               <span className="text-xs text-muted-foreground">
-                按最近 {advice.batchesUsed} 批周测算，<span className="font-medium">放回平台一批出货即提，摘掉平台与调整顺位要连续两批同向</span>；
-                没有实测数据的源不会被挪位置
+                按最近 {advice.batchesUsed} 批周测算，<span className="font-medium">放回平台 / 加成员一批出货即提，摘掉平台 / 成员要连续两批同向；顺位按稳定平台数与出货率置信下界排，单次最多调 4 个源、单个位移 ≤4 位</span>；
+                实测不足 4 的源不会被挪位置
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -543,22 +575,45 @@ export function SourcesPanel() {
               </button>
             </div>
           </div>
-          <div className="mt-3 space-y-1">
-            {advice.suggestions.map(item => (
-              <label key={item.id} className="flex cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/40">
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  checked={advicePicked.includes(item.id)}
-                  onChange={() => toggleAdvice(item.id)}
-                />
-                <span className="shrink-0 rounded bg-accent px-1.5 py-0.5 font-medium">{adviceKindLabel(item.kind)}</span>
-                <span className="min-w-0 flex-1">
-                  <span className="font-medium">{item.source}</span> · {item.action}
-                  <span className="block break-all text-muted-foreground">{item.evidence}</span>
-                </span>
-              </label>
-            ))}
+          <div className="mt-3 space-y-3">
+            {splitAdviceGroups(advice.suggestions).map(group => {
+              const groupAllPicked = group.items.every(item => advicePicked.includes(item.id))
+              const groupPickedCount = group.items.filter(item => advicePicked.includes(item.id)).length
+              return (
+                <div key={group.key}>
+                  <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-1">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      {group.label}（{group.items.length}）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => toggleAdviceGroup(group.items)}
+                      disabled={applyingAdvice}
+                      className="rounded-full border border-border px-2.5 py-0.5 text-xs font-medium hover:bg-accent disabled:opacity-50"
+                    >
+                      {groupAllPicked ? '取消全选' : `全选${groupPickedCount ? `（已选 ${groupPickedCount}）` : ''}`}
+                    </button>
+                  </div>
+                  <div className="mt-1 space-y-1">
+                    {group.items.map(item => (
+                      <label key={item.id} className="flex cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/40">
+                        <input
+                          type="checkbox"
+                          className="mt-0.5"
+                          checked={advicePicked.includes(item.id)}
+                          onChange={() => toggleAdvice(item.id)}
+                        />
+                        <span className="shrink-0 rounded bg-accent px-1.5 py-0.5 font-medium">{adviceKindLabel(item.kind)}</span>
+                        <span className="min-w-0 flex-1">
+                          <span className="font-medium">{item.source}</span> · {item.action}
+                          <span className="block break-all text-muted-foreground">{item.evidence}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )
+            })}
           </div>
         </div>
       )}

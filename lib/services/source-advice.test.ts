@@ -38,7 +38,7 @@ vi.mock('@/lib/services/app-setting', () => ({
   writeSetting: async (key: string, value: unknown) => { mocks.settings.set(key, value) },
 }))
 
-const { computeAdvice, applyAdvice, buildAdvice, undoAdvice, UNDO_SETTING_KEY } = await import('@/lib/services/source-advice')
+const { computeAdvice, applyAdvice, buildAdvice, undoAdvice, wilsonLowerBound, sortAdvice, UNDO_SETTING_KEY } = await import('@/lib/services/source-advice')
 const { probeCellKey } = await import('@/lib/services/source-probe')
 const { COMPOSITE_SETTING_KEY, _clearCompositeSettingsCacheForTest } = await import('@/lib/services/composite-source')
 const { sourceHealth } = await import('@/lib/server/source-health')
@@ -155,16 +155,21 @@ describe('computeAdvice', () => {
     expect(out.filter(a => a.kind === 'drop-pt')).toEqual([])
   })
 
-  it('顺位是全局的：一次只出一套建议，按「出货批数 → 覆盖平台数 → 延迟」排', () => {
+  it('顺位是全局的：一次只出一套建议，稳定平台多/出货率高的排前面', () => {
     // 甲两个平台两批全出货、乙只覆盖酷我且第二批少一首 ⇒ 甲该提到前面
     const rows = [source('甲', 2, ['kw', 'tx']), source('乙', 1, ['kw'])]
     const b1 = batch({ 甲: { kw: { ok: 2, latencies: [200] }, tx: { ok: 2, latencies: [260] } }, 乙: { kw: { ok: 2, latencies: [90] } } }, new Date(Date.UTC(2026, 9, 8)))
-    const b2 = batch({ 甲: { kw: { ok: 2, latencies: [210] }, tx: { ok: 2, latencies: [250] } }, 乙: { kw: { ok: 1, latencies: [80] } } }, new Date(Date.UTC(2026, 9, 1)))
+    const b2 = batch({ 甲: { kw: { ok: 2, latencies: [210] }, tx: { ok: 2, latencies: [250] } }, 乙: { kw: { ok: 2, latencies: [80] } } }, new Date(Date.UTC(2026, 9, 1)))
     const out = computeAdvice(rows, [b1, b2]).filter(a => a.kind === 'priority')
     expect(out.map(a => `${a.source}→${a.patch.priority}`)).toEqual(['甲→1', '乙→2'])
     // priority 是全局顺位：不带平台，且同一个源不会有两套互相矛盾的说法
     expect(out.every(a => a.platforms.length === 0)).toBe(true)
     expect(new Set(out.map(a => a.path)).size).toBe(out.length)
+    // 依据写清算法口径：两批出货/有效样本、稳定平台数、Wilson 下界 score、延迟
+    expect(out[0].evidence).toContain('两批 8/8 出货（有效 8）')
+    expect(out[0].evidence).toContain('稳定平台 2 个')
+    expect(out[0].evidence).toMatch(/score 0\.\d\d/)
+    expect(out[0].evidence).toContain('中位 210ms')
   })
 
   it('快但只能覆盖一个平台的源，不该压过慢但两个平台都能干的源', () => {
@@ -175,16 +180,110 @@ describe('computeAdvice', () => {
     expect(out.map(a => `${a.source}→${a.patch.priority}`)).toEqual(['慢而宽→1', '快而窄→2'])
   })
 
+  it('小样本不压过大样本：4/4 的源排在 10/10 前面时，用 Wilson 下界把它拨回去', () => {
+    const rows = [source('小样本', 1, ['kw']), source('大样本', 2, ['kw', 'tx', 'wy', 'kg', 'mg'])]
+    const full = { ok: 1 }
+    const b1 = batch({ 小样本: { kw: { ok: 2 } }, 大样本: { kw: full, tx: full, wy: full, kg: full, mg: full } }, new Date(Date.UTC(2026, 9, 8)))
+    const b2 = batch({ 小样本: { kw: { ok: 2 } }, 大样本: { kw: full, tx: full, wy: full, kg: full, mg: full } }, new Date(Date.UTC(2026, 9, 1)))
+    const out = computeAdvice(rows, [b1, b2]).filter(a => a.kind === 'priority')
+    expect(out.map(a => `${a.source}→${a.patch.priority}`)).toEqual(['大样本→1', '小样本→2'])
+    // Wilson 下界：1/1 不该压过 10/10，0 出货是 0
+    expect(wilsonLowerBound(1, 1)).toBeLessThan(wilsonLowerBound(10, 10))
+    expect(wilsonLowerBound(4, 4)).toBeLessThan(wilsonLowerBound(10, 10))
+    expect(wilsonLowerBound(0, 4)).toBe(0)
+    expect(wilsonLowerBound(0, 0)).toBe(0)
+  })
+
+  it('出货率打平（差 <0.1）时不因延迟差异抖动：保持原相对顺序', () => {
+    const rows = [source('慢的', 1, ['kw']), source('快的', 2, ['kw'])]
+    const b1 = batch({ 慢的: { kw: { ok: 2, latencies: [900] } }, 快的: { kw: { ok: 2, latencies: [50] } } }, new Date(Date.UTC(2026, 9, 8)))
+    const b2 = batch({ 慢的: { kw: { ok: 2, latencies: [900] } }, 快的: { kw: { ok: 2, latencies: [50] } } }, new Date(Date.UTC(2026, 9, 1)))
+    expect(computeAdvice(rows, [b1, b2]).filter(a => a.kind === 'priority')).toEqual([])
+  })
+
   it('没有实测数据的源一个位置都不动（"没测过"不该被排到队尾锁死）', () => {
     const rows = [source('甲', 3, ['kw']), source('乙', 1, ['kw']), source('没测过的丙', 2, ['kw'])]
     const out = computeAdvice(rows, [
-      batch({ 甲: { kw: { ok: 2, latencies: [150] } }, 乙: { kw: { ok: 2, latencies: [900] } } }, new Date(Date.UTC(2026, 9, 8))),
-      batch({ 甲: { kw: { ok: 2, latencies: [160] } }, 乙: { kw: { ok: 2, latencies: [910] } } }, new Date(Date.UTC(2026, 9, 1))),
+      // 甲 4/4，乙 2/4：出货率差出 0.1 以上，甲该上、乙该下；丙没数据原位不动
+      batch({ 甲: { kw: { ok: 2, latencies: [150] } }, 乙: { kw: { ok: 1, bad: 1, latencies: [900] } } }, new Date(Date.UTC(2026, 9, 8))),
+      batch({ 甲: { kw: { ok: 2, latencies: [160] } }, 乙: { kw: { ok: 1, bad: 1, latencies: [910] } } }, new Date(Date.UTC(2026, 9, 1))),
     ])
     expect(out.map(a => a.source)).toEqual(['甲', '乙'])
     expect(out.find(a => a.source === '甲')?.patch.priority).toBe(1)
     expect(out.find(a => a.source === '乙')?.patch.priority).toBe(3)
     expect(out.some(a => a.source === '没测过的丙')).toBe(false)
+  })
+
+  it('有效样本不足 4 的源不参与排序（原位不动）', () => {
+    const rows = [source('样本少的', 1, ['kw']), source('样本足的', 2, ['kw'])]
+    // 样本少的：两批合计只有 2 个有效样本（2/2），达不到参与门槛
+    const out = computeAdvice(rows, [
+      batch({ 样本少的: { kw: { ok: 1 } }, 样本足的: { kw: { ok: 2, latencies: [100] } } }, new Date(Date.UTC(2026, 9, 8))),
+      batch({ 样本少的: { kw: { ok: 1 } }, 样本足的: { kw: { ok: 2, latencies: [100] } } }, new Date(Date.UTC(2026, 9, 1))),
+    ])
+    expect(out.filter(a => a.kind === 'priority')).toEqual([])
+  })
+
+  it('只有一批有数据的源可以参与，但依据里要标注「仅一批有数据」', () => {
+    const rows = [source('甲', 2, ['kw']), source('乙', 1, ['kw'])]
+    const out = computeAdvice(rows, [
+      batch({ 甲: { kw: { ok: 4, latencies: [100] } }, 乙: { kw: { ok: 1, bad: 1, latencies: [200] } } }, new Date(Date.UTC(2026, 9, 8))),
+      batch({ 乙: { kw: { ok: 1, bad: 1, latencies: [200] } } }, new Date(Date.UTC(2026, 9, 1))),
+    ]).filter(a => a.kind === 'priority')
+    expect(out.map(a => `${a.source}→${a.patch.priority}`)).toEqual(['甲→1', '乙→2'])
+    expect(out.find(a => a.source === '甲')?.evidence).toContain('仅一批有数据')
+    expect(out.find(a => a.source === '乙')?.evidence).not.toContain('仅一批有数据')
+  })
+
+  it('单次最多调 4 个源、单个位移不超过 4：超限的置换环整环跳过，改完顺位仍唯一', () => {
+    // 6 个源当前顺位 1..6 恰好是"越差越靠前"：1↔6 那个环位移 5 超限整环跳过；
+    // 其余 4 个源在同一个环里（最大位移 3）→ 整环接受，正好用满 4 个源的名额
+    const rows = [1, 2, 3, 4, 5, 6].map(n => source(`S${n}`, n, ['kw']))
+    const cellOf = (n: number) => {
+      const total = [0, 1, 2, 3, 4, 6][n - 1]
+      const latestOk = Math.min(3, Math.floor(total / 2))
+      const prevOk = total - latestOk
+      return {
+        latest: { kw: { ok: latestOk, bad: 3 - latestOk, latencies: [100] } },
+        prev: { kw: { ok: prevOk, bad: 3 - prevOk, latencies: [100] } },
+      }
+    }
+    const b1 = batch(Object.fromEntries([1, 2, 3, 4, 5, 6].map(n => [`S${n}`, cellOf(n).latest])), new Date(Date.UTC(2026, 9, 8)))
+    const b2 = batch(Object.fromEntries([1, 2, 3, 4, 5, 6].map(n => [`S${n}`, cellOf(n).prev])), new Date(Date.UTC(2026, 9, 1)))
+    const out = computeAdvice(rows, [b1, b2]).filter(a => a.kind === 'priority')
+    // 4 个源在同一个置换环里：按调整后的顺位排 S5→2、S4→3、S2→4、S3→5
+    expect(out.map(a => `${a.source}→${a.patch.priority}`)).toEqual(['S5→2', 'S4→3', 'S2→4', 'S3→5'])
+    // 1↔6 那个环位移 5 超限，两个都没动
+    expect(out.some(a => a.source === 'S1' || a.source === 'S6')).toBe(false)
+    // 改完顺位仍然唯一
+    const next = rows.map(r => out.find(a => a.path === r.path)?.patch.priority ?? r.priority)
+    expect(new Set(next).size).toBe(rows.length)
+  })
+
+  it('分组排序：平台/成员建议在前（按类型），顺位建议单独成组排最后（按调整后顺位）', () => {
+    const rows = [source('甲', 2, ['kw']), source('乙', 1, ['kw'])]
+    const out = computeAdvice(rows, [
+      batch({ 甲: { kw: { ok: 2, latencies: [100] }, tx: { ok: 2, latencies: [120] } }, 乙: { kw: { ok: 1, bad: 1, latencies: [300] } } }, new Date(Date.UTC(2026, 9, 8))),
+      batch({ 甲: { kw: { ok: 2, latencies: [100] } }, 乙: { kw: { ok: 1, bad: 1, latencies: [300] } } }, new Date(Date.UTC(2026, 9, 1))),
+    ])
+    expect(out.map(a => a.kind)).toEqual(['add-pt', 'priority', 'priority'])
+    expect(out.filter(a => a.kind === 'priority').map(a => `${a.source}→${a.patch.priority}`)).toEqual(['甲→1', '乙→2'])
+  })
+
+  it('sortAdvice：平台/成员建议按类型稳定排序在前，顺位建议按调整后顺位排最后', () => {
+    type Advice = ReturnType<typeof computeAdvice>[number]
+    const mk = (kind: Advice['kind'], id: string, priority?: number): Advice => ({
+      id, kind, path: `${id}.js`, source: id, platforms: [], action: id, evidence: '',
+      patch: priority !== undefined ? { priority } : {},
+    })
+    const list = [
+      mk('priority', 'p2', 5),
+      mk('add-member', 'm1'),
+      mk('priority', 'p1', 2),
+      mk('drop-pt', 'd1'),
+      mk('add-pt', 'a1'),
+    ]
+    expect(sortAdvice(list).map(i => i.id)).toEqual(['a1', 'd1', 'm1', 'p1', 'p2'])
   })
 
   it('有实测的源不足 2 个就不动顺位；priority 有重复（顺序本身说不清）时整套跳过', () => {
