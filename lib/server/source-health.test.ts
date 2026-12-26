@@ -163,6 +163,19 @@ describe('3c 冷却状态机', () => {
     expect(sourceHealth.coolStatus('源S', 'kw')).toEqual({ skip: true, retryAfterMs: 60_000, cooling: true })
   })
 
+  it('假音频/试听片段（byte:fake）单次即冷却：不等连续两次，也不再白占竞速名额', () => {
+    resolveTimes('源FAKE', 'kw', 'ok', 2, 100)
+    sourceHealth.recordByte('源FAKE', 'kw', 'fake', '疑似试听片段（adts-aac）：时长=12.5s 期望=251s')
+    const v = sourceHealth.view('源FAKE', 'kw')
+    expect(v?.band).toBe('cooling')
+    expect(v?.retryAfterMs).toBe(60_000)
+    expect(sourceHealth.coolStatus('源FAKE', 'kw').skip).toBe(true)
+    // 冷却到期照常放半开，一次真实成功即恢复
+    vi.advanceTimersByTime(60_000)
+    sourceHealth.recordResolve('源FAKE', 'kw', 'ok', 120)
+    expect(sourceHealth.coolStatus('源FAKE', 'kw').skip).toBe(false)
+  })
+
   it('挂起类坏（取址超时）按 5min 冷却：它烧掉的是整份单源预算', () => {
     resolveTimes('源T', 'kw', 'timeout', 2, 8000)
     expect(sourceHealth.view('源T', 'kw')?.retryAfterMs).toBe(300_000)

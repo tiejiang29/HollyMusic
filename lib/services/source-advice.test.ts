@@ -43,7 +43,7 @@ const { probeCellKey } = await import('@/lib/services/source-probe')
 const { COMPOSITE_SETTING_KEY, _clearCompositeSettingsCacheForTest } = await import('@/lib/services/composite-source')
 const { sourceHealth } = await import('@/lib/server/source-health')
 
-type CellSeed = { ok?: number; bad?: number; samples?: number; latencies?: number[]; badReason?: string | null }
+type CellSeed = { ok?: number; bad?: number; fake?: number; samples?: number; latencies?: number[]; badReason?: string | null }
 
 const cell = (seed: CellSeed) => ({
   samples: seed.samples ?? (seed.ok ?? 0) + (seed.bad ?? 0),
@@ -51,6 +51,7 @@ const cell = (seed: CellSeed) => ({
   badCount: seed.bad ?? 0,
   latencies: seed.latencies ?? [],
   badReason: seed.badReason ?? null,
+  fakeCount: seed.fake ?? 0,
 })
 
 /** batches[0] 是最新一批；cells 用 { '源名': { 平台: 格 } } 写，读起来像人话 */
@@ -308,6 +309,27 @@ describe('computeAdvice：聚合成员增删', () => {
     expect(evidence).toContain('假音频')
     expect(evidence).toContain('连续两批判坏')
     expect(drops[0].patch.member).toEqual({ sourceName: '甲', add: [], remove: ['kw', 'tx'] })
+  })
+
+  it('最新一批周测判到假音频（fake）⇒ 单次即摘成员，哪怕上一批出货', () => {
+    const rows = [source('试听源', 1, ['kw'])]
+    const out = computeAdvice(rows, [
+      batch({ 试听源: { kw: { bad: 2, fake: 2, badReason: '疑似试听片段（adts-aac）：时长=12.8s 期望=350s' } } }, new Date(Date.UTC(2026, 9, 8))),
+      batch({ 试听源: { kw: { ok: 2 } } }, new Date(Date.UTC(2026, 9, 1))),
+    ], { members: [{ sourceName: '试听源', platform: 'kw' }] })
+    const drops = out.filter(a => a.kind === 'drop-member')
+    expect(drops).toHaveLength(1)
+    expect(drops[0].platforms).toEqual(['kw'])
+    expect(drops[0].evidence).toContain('最新一批周测判到假音频')
+    expect(drops[0].evidence).toContain('adts-aac')
+  })
+
+  it('最近一批判到假音频的格不建议加成员（哪怕同格另一首样本出货）', () => {
+    const rows = [source('试听源', 1, ['kw'])]
+    const out = computeAdvice(rows, [
+      batch({ 试听源: { kw: { ok: 1, bad: 1, fake: 1, badReason: '疑似试听片段（adts-aac）' } } }, new Date(Date.UTC(2026, 9, 8))),
+    ], { members: [] })
+    expect(out.filter(a => a.kind === 'add-member')).toEqual([])
   })
 
   it('单批坏的另一批没测到 ⇒ 不摘成员（与 pt 同一套不对称门槛）', () => {

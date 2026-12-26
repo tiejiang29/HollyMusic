@@ -187,10 +187,13 @@ export function computeAdvice(rows: AdviceRow[], batches: ProbeBatch[], ctx: Adv
       const b = prev?.cells.get(key)
       const bothBad = !!prev && !!a && !!b && a.okCount === 0 && a.badCount > 0 && b.okCount === 0 && b.badCount > 0
       const fake = fakeKeys.has(key)
+      // 周测自己判到的假音频/试听片段：结果落库（SourceProbeResult），重启不丢，同样单次即摘
+      const fakeProbe = (a?.fakeCount ?? 0) > 0
       const dead = !row || (row.pt.length > 0 && !row.pt.includes(member.platform))
-      if (!fake && !bothBad && !dead) continue
+      if (!fake && !fakeProbe && !bothBad && !dead) continue
       const reasons: string[] = []
       if (fake) reasons.push('健康账本记到假音频/试听片段（byte:fake）')
+      if (fakeProbe) reasons.push(`最新一批周测判到假音频/试听片段：${a?.badReason ?? '原因未记'}`)
       if (bothBad) reasons.push(`连续两批判坏：${b?.badReason ?? a?.badReason ?? '原因未记'}`)
       if (dead) reasons.push(row ? '配置的 pt 已不含该平台（死成员）' : '音源已停用或已删除（死成员）')
       const entry = dropBySource.get(member.sourceName) ?? { row, items: [] }
@@ -220,7 +223,8 @@ export function computeAdvice(rows: AdviceRow[], batches: ProbeBatch[], ctx: Adv
           if (memberKeys.has(`${row.name}\u0000${platform}`)) return false
           if (row.pt.length > 0 && !row.pt.includes(platform)) return false
           const cell = latest.cells.get(probeCellKey(row.name, platform))
-          return !!cell && cell.okCount > 0
+          // 最近一批判到假音频的格不加（哪怕同一格另一首样本出货）：时长/字节证据比"能取到地址"更硬
+          return !!cell && cell.okCount > 0 && (cell.fakeCount ?? 0) === 0
         })
         if (!platforms.length) return null
         let ok = 0

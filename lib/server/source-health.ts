@@ -266,7 +266,10 @@ class SourceHealthLedger {
     let consecutiveBad = 0
     for (let i = st.samples.length - 1; i >= 0 && st.samples[i].bad; i--) consecutiveBad++
 
-    if (wasProbing || consecutiveBad >= COOLING_TRIP) {
+    // 假音频/试听片段（byte:fake）是字节级确定性证据，单次即冷却：再让它留在竞速里只会
+    // 白占一个并发位，用户还得听完 12 秒片段才发现不对（2026-12-25 实测：12.5s ADTS 试听）
+    const fakeSample = s.kind === 'byte:fake'
+    if (wasProbing || fakeSample || consecutiveBad >= COOLING_TRIP) {
       // 半开失败（wasProbing）不要求攒满连续次数：刚试过就不行，直接进下一轮冷却
       const mult = wasProbing ? st.backoffs + 1 : 0
       st.backoffs = mult

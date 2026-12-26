@@ -19,6 +19,8 @@ import { prisma } from '@/lib/db'
 import { musicSourceManager, readUrlBudgets } from '@/lib/music-source-manager'
 import { sourceHealth } from '@/lib/server/source-health'
 import { judgeUpstreamPayload, SNIFF_HEAD_BYTES } from '@/lib/server/audio-sniff'
+import { judgePayloadLength, minDeclaredBytes as computeMinDeclaredBytes } from '@/lib/server/audio-integrity'
+import { parseIntervalToSeconds } from '@/lib/types/player'
 import { safePublicFetch } from '@/lib/server/url-guard'
 import { listSourcesWithStatus } from '@/lib/services/source-manager-service'
 import type { SourceProbeVerdict, SourceWithStatus } from '@/lib/services/source-manager-service'
@@ -217,8 +219,18 @@ function toProbeMusicInfo(row: MusicInfoRow): MusicInfo {
 /**
  * 首块验证：把"拿到了地址"与"地址真能给音频字节"分开计。
  * 走 safePublicFetch（逐跳 SSRF 校验），只读头部，不落磁盘缓存也不进音乐库。
+ *
+ * 除了容器嗅探，这里还要做**试听片段早判**（与播放路径 audio-serve 同一个
+ * `judgePayloadLength`）：只查魔数的话，12.5 秒的 ADTS 试听片段是合法容器，
+ * 周测会判 ok，建议层就会一直把这种源×平台当成好成员加进聚合（2026-12-25 实测：
+ * 念心 kw / stellarwave kw 两格就是这么"复活"的）。时长判据需要整曲总长度
+ * （Range 响应的 Content-Range / 200 的 Content-Length）、样本曲期望时长与
+ * 各档最小声明字节数；拿不到就不判（宁放过不误杀，与播放路径同口径）。
  */
-export async function verifyHead(url: string): Promise<{ outcome: ProbeCellOutcome; reason: string | null; container: string | null }> {
+export async function verifyHead(
+  url: string,
+  opts: { intervalSec?: number; minDeclaredBytes?: number | null } = {}
+): Promise<{ outcome: ProbeCellOutcome; reason: string | null; container: string | null }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), HEAD_TIMEOUT_MS)
   timer.unref?.()
@@ -230,13 +242,32 @@ export async function verifyHead(url: string): Promise<{ outcome: ProbeCellOutco
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
       },
     })
-    const head = new Uint8Array(await resp.arrayBuffer())
+    const body = new Uint8Array(await resp.arrayBuffer())
     await resp.body?.cancel().catch(() => {})
     const judgment = judgeUpstreamPayload({
       contentType: resp.headers.get('content-type'),
-      head: head.subarray(0, SNIFF_HEAD_BYTES),
+      head: body.subarray(0, SNIFF_HEAD_BYTES),
     })
-    if (judgment.verdict === 'audio') return { outcome: 'ok', reason: null, container: judgment.container }
+    if (judgment.verdict === 'audio') {
+      const totalBytes = declaredTotalBytes(resp.headers, resp.status)
+      if (totalBytes !== null) {
+        const lenCheck = judgePayloadLength({
+          head: body,
+          sizeBytes: totalBytes,
+          minDeclaredBytes: opts.minDeclaredBytes ?? null,
+          intervalSec: opts.intervalSec ?? 0,
+          container: judgment.container,
+        })
+        if (lenCheck.reject) {
+          return {
+            outcome: 'fake',
+            reason: `疑似试听片段（${lenCheck.basis}）：${lenCheck.detail}`,
+            container: judgment.container,
+          }
+        }
+      }
+      return { outcome: 'ok', reason: null, container: judgment.container }
+    }
     if (!resp.ok) return { outcome: 'http-error', reason: `HTTP ${resp.status}｜${judgment.reason}`, container: null }
     if (judgment.verdict === 'reject') return { outcome: 'fake', reason: judgment.reason, container: null }
     return { outcome: 'unverified', reason: judgment.reason, container: null }
@@ -246,6 +277,29 @@ export async function verifyHead(url: string): Promise<{ outcome: ProbeCellOutco
   } finally {
     clearTimeout(timer)
   }
+}
+
+/** 整曲总字节数：206 的 Content-Range（bytes 0-65535/总长）优先，200 才信 Content-Length */
+function declaredTotalBytes(
+  headers: { get(name: string): string | null },
+  status: number
+): number | null {
+  const range = headers.get('content-range')
+  if (range) {
+    const m = /\/\s*(\d+)\s*$/.exec(range)
+    if (m) {
+      const total = Number(m[1])
+      if (Number.isFinite(total) && total > 0) return total
+    }
+  }
+  if (status === 200) {
+    const cl = headers.get('content-length')
+    if (cl) {
+      const total = Number(cl)
+      if (Number.isFinite(total) && total > 0) return total
+    }
+  }
+  return null
 }
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
@@ -308,7 +362,10 @@ async function probeOne(
   if (!resolved.ok) {
     return { ...base, outcome: resolved.outcome, latencyMs: resolved.latencyMs, reason: resolved.reason, container: null }
   }
-  const head = await verifyHead(resolved.url)
+  const head = await verifyHead(resolved.url, {
+    intervalSec: parseIntervalToSeconds(cell.musicInfo.interval),
+    minDeclaredBytes: computeMinDeclaredBytes(cell.musicInfo.types?.map(t => t.size)),
+  })
   return { ...base, outcome: head.outcome, latencyMs: resolved.latencyMs, reason: head.reason, container: head.container }
 }
 
@@ -404,6 +461,8 @@ export interface ProbeBatchCell {
   latencies: number[]
   /** 第一句坏因，面板直接展示（"为什么建议摘掉它"没有这句就说不清） */
   badReason: string | null
+  /** 本格里 outcome=fake（假音频/试听片段）的行数：字节级确定性证据，建议层单次即摘 */
+  fakeCount: number
 }
 
 /** 一批周测（一个 runAt 一批），按时间新→旧排 */
@@ -435,13 +494,14 @@ export async function recentProbeBatches(limit = 4): Promise<ProbeBatch[]> {
     const cells = byRun.get(at) ?? new Map<string, ProbeBatchCell>()
     byRun.set(at, cells)
     const key = probeCellKey(r.source, r.platform)
-    const cell = cells.get(key) ?? { samples: 0, okCount: 0, badCount: 0, latencies: [], badReason: null }
+    const cell = cells.get(key) ?? { samples: 0, okCount: 0, badCount: 0, latencies: [], badReason: null, fakeCount: 0 }
     cell.samples++
     if (r.outcome === 'ok') {
       cell.okCount++
       if (typeof r.latencyMs === 'number') cell.latencies.push(r.latencyMs)
     } else if (BAD_OUTCOMES.has(r.outcome)) {
       cell.badCount++
+      if (r.outcome === 'fake') cell.fakeCount++
       cell.badReason = cell.badReason ?? (r.reason ?? r.outcome)
     }
     cells.set(key, cell)

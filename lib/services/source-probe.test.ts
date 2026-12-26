@@ -36,7 +36,7 @@ vi.mock('@/lib/music-source-manager', () => ({
   readUrlBudgets: () => ({ urlMs: 15_000, perSourceMs: 8_000, totalMs: 18_000 }),
 }))
 
-const { planCells, pickProbeSamples, latestProbeCells, seedHealthFromProbe, runSourceProbe } = await import('@/lib/services/source-probe')
+const { planCells, pickProbeSamples, latestProbeCells, seedHealthFromProbe, runSourceProbe, verifyHead } = await import('@/lib/services/source-probe')
 const { listSourcesWithStatus } = await import('@/lib/services/source-manager-service')
 const { sourceHealth } = await import('@/lib/server/source-health')
 
@@ -370,5 +370,77 @@ describe('latestProbeCells 与先验注入', () => {
     sourceHealth.recordResolve('被冤枉的', 'kw', 'ok', 200)
     expect(sourceHealth.coolStatus('被冤枉的', 'kw').skip).toBe(false)
     expect(sourceHealth.view('被冤枉的', 'kw')?.backoffs).toBe(0)
+  })
+})
+
+describe('verifyHead 的试听片段早判', () => {
+  const adtsFrame = (frameLength = 139, sampleRateIndex = 4) => {
+    const b = Buffer.alloc(frameLength, 0)
+    b[0] = 0xff
+    b[1] = 0xf1
+    b[2] = (2 << 6) | (sampleRateIndex << 2)
+    b[3] = ((frameLength >> 11) & 0x03) << 6
+    b[4] = (frameLength >> 3) & 0xff
+    b[5] = (frameLength & 0x07) << 5
+    return b
+  }
+  const adtsBody = (frames: number) => Buffer.concat(Array.from({ length: frames }, () => adtsFrame()))
+  /** 551 帧 × 139B = 76589B 的 ADTS：约 12.8 秒，正是生产试听片段的形状 */
+  const TOTAL = 551 * 139
+  const rangeResponse = (body: Buffer, total: number) => ({
+    ok: true, status: 206,
+    headers: {
+      get: (k: string) => {
+        const key = k.toLowerCase()
+        if (key === 'content-type') return 'audio/aac'
+        if (key === 'content-range') return `bytes 0-${body.length - 1}/${total}`
+        return null
+      },
+    },
+    arrayBuffer: async () => body,
+    body: { cancel: async () => {} },
+  })
+
+  it('12.8 秒 ADTS 试听片段判成 fake（只查容器魔数的旧口径会把它当出货）', async () => {
+    mocks.safePublicFetch.mockResolvedValue(rangeResponse(adtsBody(551).subarray(0, 64 * 1024), TOTAL))
+    const r = await verifyHead('https://up.example/trial.aac', { intervalSec: 350, minDeclaredBytes: null })
+    expect(r.outcome).toBe('fake')
+    expect(r.container).toBe('mpeg-frame')
+    expect(r.reason).toContain('疑似试听片段')
+    expect(r.reason).toContain('adts-aac')
+  })
+
+  it('缺期望时长或缺整曲总长度时不做时长判定，合法容器仍判 ok（宁放过不误杀）', async () => {
+    mocks.safePublicFetch.mockResolvedValue(rangeResponse(adtsBody(551).subarray(0, 64 * 1024), TOTAL))
+    expect((await verifyHead('https://up.example/trial.aac')).outcome).toBe('ok')
+    expect((await verifyHead('https://up.example/trial.aac', { intervalSec: 350 })).outcome).toBe('fake')
+    mocks.safePublicFetch.mockResolvedValue(audioResponse())
+    expect((await verifyHead('https://up.example/a.flac', { intervalSec: 350, minDeclaredBytes: 30 * 1024 * 1024 })).outcome).toBe('ok')
+  })
+
+  it('周测落库的 fake 行会计入批次的 fakeCount（建议层据此单次摘成员）', async () => {
+    vi.mocked(listSourcesWithStatus).mockResolvedValue([{ name: '试听源', path: 'a.js', enabled: true, pt: ['kw'] }] as never)
+    mocks.getHealthStatus.mockReturnValue([{
+      name: '试听源', supportedSources: ['kw'], supportedActions: { kw: ['musicUrl'] },
+    }] as never)
+    mocks.probeSourceUrl.mockResolvedValue({ ok: true, url: 'https://up.example/trial.aac', latencyMs: 100 })
+    mocks.safePublicFetch.mockResolvedValue(rangeResponse(adtsBody(551).subarray(0, 64 * 1024), TOTAL))
+    stubSampleQueries()
+    mocks.prisma.musicInfo.findMany.mockImplementation(async (arg: { where: { id?: { in?: number[] } } }) => {
+      const ids = arg.where.id?.in
+      if (!ids) return []
+      return ids.map(id => ({
+        id, source: 'kw', songmid: `kw-${id}`,
+        data: JSON.stringify({ name: '测试歌', singer: '测试歌手', songmid: `kw-${id}`, interval: '05:50', types: [] }),
+        name: '测试歌', singer: '测试歌手', durationSeconds: 350, hash: null, copyrightId: null,
+        songId: null, albumId: null, albumMid: null, strMediaMid: null,
+      }))
+    })
+
+    const summary = await runSourceProbe('manual')
+    expect(summary.badCount).toBe(2)
+    const written = mocks.prisma.sourceProbeResult.create.mock.calls.map(c => c[0].data)
+    expect(written.every(r => r.outcome === 'fake')).toBe(true)
+    expect(written[0].reason).toContain('疑似试听片段')
   })
 })
