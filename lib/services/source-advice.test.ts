@@ -42,6 +42,7 @@ const { computeAdvice, applyAdvice, buildAdvice, undoAdvice, UNDO_SETTING_KEY } 
 const { probeCellKey } = await import('@/lib/services/source-probe')
 const { COMPOSITE_SETTING_KEY, _clearCompositeSettingsCacheForTest } = await import('@/lib/services/composite-source')
 const { sourceHealth } = await import('@/lib/server/source-health')
+const { markFake, _resetFakeMarksForTest } = await import('@/lib/server/source-fake-marks')
 
 type CellSeed = { ok?: number; bad?: number; fake?: number; samples?: number; latencies?: number[]; badReason?: string | null }
 
@@ -425,10 +426,13 @@ describe('聚合成员固化与撤销', () => {
     mocks.settings.clear()
     mocks.configText = '{"sources":[]}'
     _clearCompositeSettingsCacheForTest()
+    _resetFakeMarksForTest()
+    sourceHealth.reset()
   })
 
   afterEach(() => {
     _clearCompositeSettingsCacheForTest()
+    _resetFakeMarksForTest()
     mocks.settings.delete(COMPOSITE_SETTING_KEY)
   })
 
@@ -486,5 +490,36 @@ describe('聚合成员固化与撤销', () => {
     expect(drop?.source).toBe('假音频源')
     expect(drop?.platforms).toEqual(['kw'])
     expect(drop?.evidence).toContain('假音频')
+  })
+
+  it('持久化的真实流量假音频标记（重启后内存账本已空）仍能触发 drop-member 并阻止加回', async () => {
+    mocks.config.sources = [
+      { path: 'custom-sources/甲.js', name: '甲', priority: 1, enabled: true, pt: ['kw'] },
+      { path: 'custom-sources/乙.js', name: '乙', priority: 2, enabled: true, pt: ['kw'] },
+    ]
+    mocks.settings.set(COMPOSITE_SETTING_KEY, {
+      ...baseComposite,
+      members: [{ sourceName: '甲', platform: 'kw' }],
+    })
+    twoRuns()
+    const row = (runAt: Date, source: string) => ({ runAt, source, platform: 'kw', outcome: 'ok', latencyMs: 100, reason: null })
+    mocks.prisma.sourceProbeResult.findMany.mockResolvedValue([
+      row(new Date(Date.UTC(2026, 9, 8)), '甲'), row(new Date(Date.UTC(2026, 9, 1)), '甲'),
+      row(new Date(Date.UTC(2026, 9, 8)), '乙'), row(new Date(Date.UTC(2026, 9, 1)), '乙'),
+    ] as never)
+    await markFake('甲', 'kw', '疑似试听片段（adts-aac）：时长=12.5s 期望=251s', 'kw-157580814')
+
+    const view = await buildAdvice()
+    const drop = view.suggestions.find(a => a.kind === 'drop-member')
+    expect(drop?.source).toBe('甲')
+    expect(drop?.platforms).toEqual(['kw'])
+    expect(drop?.evidence).toContain('假音频')
+    // 乙周测两批都出货且没有 fake 证据，仍应建议加成员
+    expect(view.suggestions.some(a => a.kind === 'add-member' && a.source === '乙')).toBe(true)
+
+    // 乙也出现真实流量假音频 → 不再建议加成员
+    await markFake('乙', 'kw', '疑似试听片段', 'kw-2')
+    const view2 = await buildAdvice()
+    expect(view2.suggestions.some(a => a.kind === 'add-member' && a.source === '乙')).toBe(false)
   })
 })

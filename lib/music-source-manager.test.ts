@@ -23,6 +23,15 @@ vi.mock('./services/api-catalog', () => ({
   getApiRequestPolicy: vi.fn(async () => ({ disabledInterfaceIds: [] })),
   recordRuntimeTrace: vi.fn(async () => {}),
 }))
+const { isFakeMarkedForSongMock, seedCooldownFromFakeMarksMock } = vi.hoisted(() => ({
+  isFakeMarkedForSongMock: vi.fn<(source: string, platform: string, uid: string | null | undefined) => boolean>(() => false),
+  seedCooldownFromFakeMarksMock: vi.fn(async () => 0),
+}))
+vi.mock('./server/source-fake-marks', () => ({
+  isFakeMarkedForSong: isFakeMarkedForSongMock,
+  seedCooldownFromFakeMarks: seedCooldownFromFakeMarksMock,
+}))
+
 const { acquireSlot, freshLoadScript, freshGetMusicUrlWithTrace, freshDispose } = vi.hoisted(() => ({
   acquireSlot: vi.fn(),
   freshLoadScript: vi.fn(),
@@ -39,6 +48,8 @@ import type { SimulatorInstance } from './music-source-manager'
 
 beforeEach(() => {
   sourceHealth.reset()
+  isFakeMarkedForSongMock.mockReset().mockReturnValue(false)
+  seedCooldownFromFakeMarksMock.mockClear()
   vi.mocked(findAlternativesForPlatforms).mockReset().mockResolvedValue([])
   vi.mocked(recordRuntimeTrace).mockClear()
   acquireSlot.mockReset().mockResolvedValue({
@@ -371,6 +382,59 @@ describe('3c：按账本跳过冷却中的源', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('按歌跳过真实流量记过的假音频源（持久标记）', () => {
+  const markFakeFor = (source: string, platform: string, uid: string) =>
+    isFakeMarkedForSongMock.mockImplementation((s, p, u) => s === source && p === platform && u === uid)
+
+  it('瀑布：这首歌在这个源×平台记过假音频 → 直接跳过，换下一个源', async () => {
+    markFakeFor('假音频源', 'kw', 'kw-sm-1')
+    let badCalls = 0
+    const m = managerWith(
+      [
+        fakeSource('假音频源', async () => { badCalls++; return 'https://bad/fake.mp3' }),
+        fakeSource('好源', async () => 'https://ok/good.flac'),
+      ],
+      { urlMs: 1000, perSourceMs: 300, totalMs: 5000 }
+    )
+    const r = await m.getMusicUrlWithProvider(musicInfo, 'flac')
+    expect(badCalls).toBe(0)
+    expect(r.provider).toBe('好源')
+    expect(r.url).toBe('https://ok/good.flac')
+  })
+
+  it('瀑布：所有候选都被标记时退回全量（宁可慢不可无源可用）', async () => {
+    isFakeMarkedForSongMock.mockReturnValue(true)
+    let calls = 0
+    const m = managerWith(
+      [fakeSource('唯一源', async () => { calls++; return 'https://ok/only.flac' })],
+      { urlMs: 1000, perSourceMs: 800, totalMs: 5000 }
+    )
+    const r = await m.getMusicUrlWithProvider(musicInfo, 'flac')
+    expect(calls).toBe(1)
+    expect(r.url).toBe('https://ok/only.flac')
+  })
+
+  it('候选竞速：按歌标记的成员不进候选，其余成员照常出货', async () => {
+    markFakeFor('假音频源', 'kw', 'kw-sm-1')
+    let badCalls = 0
+    const manager = managerWith(
+      [
+        fakeSource('假音频源', async () => { badCalls++; return 'https://bad/fake.mp3' }),
+        fakeSource('好源', async () => 'https://ok/good.flac'),
+      ],
+      { urlMs: 1000, perSourceMs: 500, totalMs: 2000 },
+    )
+    const results = []
+    for await (const candidate of manager.getMusicUrlCandidates(musicInfo, 'flac', {
+      members: [{ sourceName: '假音频源', platform: 'kw' }, { sourceName: '好源', platform: 'kw' }],
+      width: 2,
+      deadline: Date.now() + 2000,
+    })) results.push(candidate)
+    expect(badCalls).toBe(0)
+    expect(results.map(item => item.provider)).toEqual(['好源'])
   })
 })
 

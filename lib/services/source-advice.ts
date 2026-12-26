@@ -35,6 +35,7 @@ import {
 } from '@/lib/services/composite-source'
 import { PLATFORMS, probeCellKey, recentProbeBatches, type ProbeBatch, type ProbeBatchCell } from '@/lib/services/source-probe'
 import { sourceHealth } from '@/lib/server/source-health'
+import { activeFakeKeys } from '@/lib/server/source-fake-marks'
 
 /** 固化前拍的配置原文快照，只留最近一份（撤销是"退回上一步"，不是版本历史） */
 export const UNDO_SETTING_KEY = 'source_advice_undo'
@@ -222,6 +223,8 @@ export function computeAdvice(rows: AdviceRow[], batches: ProbeBatch[], ctx: Adv
         const platforms = PLATFORMS.filter(platform => {
           if (memberKeys.has(`${row.name}\u0000${platform}`)) return false
           if (row.pt.length > 0 && !row.pt.includes(platform)) return false
+          // 真实流量（内存账本或持久标记）记过假音频的格不加：周测两首样本正常也不算数
+          if (fakeKeys.has(probeCellKey(row.name, platform))) return false
           const cell = latest.cells.get(probeCellKey(row.name, platform))
           // 最近一批判到假音频的格不加（哪怕同一格另一首样本出货）：时长/字节证据比"能取到地址"更硬
           return !!cell && cell.okCount > 0 && (cell.fakeCount ?? 0) === 0
@@ -341,6 +344,9 @@ export async function buildAdvice(): Promise<AdviceView> {
       fakeKeys.add(`${view.source}\u0000${view.platform}`)
     }
   }
+  // 真实流量的假音频证据会持久化（AppSetting，14 天 TTL）：内存账本重启清零后，
+  // 这里仍能读到，避免把刚摘掉的假音频源又建议加回聚合
+  for (const key of await activeFakeKeys()) fakeKeys.add(key)
   return {
     suggestions: computeAdvice(rows, batches, {
       // 聚合源关闭时成员不生效，也不该给增删建议

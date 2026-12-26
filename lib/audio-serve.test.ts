@@ -60,6 +60,9 @@ vi.mock('@/lib/server/audio-integrity', async () => {
   }
 })
 
+const { markFakeMock } = vi.hoisted(() => ({ markFakeMock: vi.fn(async () => {}) }))
+vi.mock('@/lib/server/source-fake-marks', () => ({ markFake: markFakeMock }))
+
 const { audioServe, _resetAudioServeConfigForTest, fileEtag } = await import('@/lib/audio-serve')
 const { logger } = await import('@/lib/logger')
 const { prisma } = await import('@/lib/db')
@@ -139,6 +142,7 @@ beforeEach(async () => {
   resetFingerprintsForTest()
   checkTrialAudioMock.mockReset()
   checkTrialAudioMock.mockResolvedValue({ trial: false, actualSec: null })
+  markFakeMock.mockClear()
   await fsp.mkdir(cacheDir, { recursive: true })
   vi.mocked(prisma.audioCache.findUnique).mockImplementation(async () => null)
   vi.mocked(prisma.audioCache.aggregate).mockImplementation(async () => ({ _sum: { size: 0 } }))
@@ -460,6 +464,8 @@ describe('AudioServe.serve() 假地址识别与换源重试', () => {
     expect(saved).toHaveLength(1) // 密文一行都没落盘，落的是换源后的那份
     expect(onCached).toHaveBeenCalledTimes(1)
     expect(sourceHealth.view('怪源', 'kw')?.badKinds['byte:fake']).toBe(1)
+    // 假音频证据要同步落持久标记（按歌跳过 + 重启后建议层仍能看见）
+    expect(markFakeMock).toHaveBeenCalledWith('怪源', 'kw', expect.stringContaining('字节未匹配'), 'kw-suspect1')
   })
 
   it('字节认不出容器**且**声明也不是音频（octet-stream 那类加密载荷）→ 不落缓存，换源重试', async () => {
@@ -579,6 +585,7 @@ describe('AudioServe.serve() 假地址识别与换源重试', () => {
     const body = await resp.arrayBuffer()
     expect(body.byteLength).toBe(FULL_LOW.length)
     expect(sourceHealth.view('片段源A', 'tx')?.badKinds['byte:fake']).toBe(1)
+    expect(markFakeMock).toHaveBeenCalledWith('片段源A', 'tx', expect.stringContaining('疑似试听片段'), 'tx-len1')
     expect(sourceHealth.view('好源B', 'tx')?.byteOk).toBe(1)
     expect(prisma.audioCache.upsert).toHaveBeenCalledTimes(1)
   })
@@ -603,6 +610,7 @@ describe('AudioServe.serve() 假地址识别与换源重试', () => {
     expect(resp.status).toBe(200)
     expect((await resp.arrayBuffer()).byteLength).toBe(FULL_LOW.length)
     expect(sourceHealth.view('AAC广告源', 'kw')?.badKinds['byte:fake']).toBe(1)
+    expect(markFakeMock).toHaveBeenCalledWith('AAC广告源', 'kw', expect.stringContaining('adts-aac'), 'kw-aac-ad')
   })
 
   it('短歌不再漏检：同一份 60 秒罐头、期望 154 秒，仍然判死（0.35 那版正是这一档漏的）', async () => {

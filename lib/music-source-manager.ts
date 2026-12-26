@@ -15,6 +15,7 @@ import { decodeLyricEntities } from './server/lyric-decode'
 import { normalizeStructuredLyricText } from './server/lyric-normalize'
 import { findBestAlternative, findAlternativesForPlatforms } from './services/source-toggle'
 import { sourceHealth, isContentMiss, type ResolveOutcome } from './server/source-health'
+import { isFakeMarkedForSong, seedCooldownFromFakeMarks } from './server/source-fake-marks'
 import type { CompositeMember, CrossPlatformMode } from './services/composite-source'
 import { getApiRequestPolicy, recordRuntimeTrace, type ApiRequestPolicy, type RuntimeApiLane } from './services/api-catalog'
 
@@ -483,6 +484,9 @@ export class MusicSourceManager {
     try {
       const m = await import('@/lib/services/source-probe')
       await m.seedHealthFromProbe()
+      // 真实流量的假音频标记也注回冷却（周测先验之后；不覆盖已有实测冷却），
+      // 同时完成持久标记的首次加载，让同步的按歌跳过从第一首歌起就有效
+      await seedCooldownFromFakeMarks()
       m.startSourceProbeScheduler()
     } catch (err) {
       logger.warn('[source-probe] 先验注入/排期启动失败（不影响取址）:', err)
@@ -696,6 +700,7 @@ export class MusicSourceManager {
       members: readonly CompositeMember[],
       alternatives: Map<SourceType, MusicInfo[]>,
     ): CandidateTarget[] => {
+      const songUid = `${musicInfo.source}-${musicInfo.songmid}`
       const targets: CandidateTarget[] = []
       for (const member of members) {
         const instance = this.instances.find(item => item.initialized && item.config.name === member.sourceName)
@@ -710,7 +715,10 @@ export class MusicSourceManager {
           targets.push({ instance, musicInfo: targetInfo })
         }
       }
-      return targets
+      // 按歌跳过：这个源×平台在这首歌上给过假音频（持久标记，14 天）就不再上场，
+      // 免得每次播放都重试一遍假源烧预算；全部被标记时退回原列表（宁慢不可无源可用）
+      const fresh = targets.filter(t => !isFakeMarkedForSong(t.instance.config.name, t.musicInfo.source, songUid))
+      return fresh.length > 0 ? fresh : targets
     }
 
     const resolveCrossTargets = async (members: readonly CompositeMember[]): Promise<{
@@ -910,7 +918,12 @@ export class MusicSourceManager {
 
     // 候选源：pt 白名单 + 脚本声明 + musicUrl 能力 + 上层排除，四道门槛一次过完。
     // 必须先拿到完整候选集，3c 才知道"跳掉冷却中的源之后还剩不剩人"。
-    const candidates = this.eligibleFor(availableInstances, musicInfo.source, excludeProviders)
+    const allCandidates = this.eligibleFor(availableInstances, musicInfo.source, excludeProviders)
+    // 按歌跳过：真实流量里这首歌在这个源×平台给过假音频（持久标记，14 天）；
+    // 全部被标记时退回全量候选，避免整首歌无源可用
+    const songUid = `${musicInfo.source}-${musicInfo.songmid}`
+    const freshCandidates = allCandidates.filter(i => !isFakeMarkedForSong(i.config.name, musicInfo.source, songUid))
+    const candidates = freshCandidates.length > 0 ? freshCandidates : allCandidates
 
     // 3c：跳过处于冷却的 `源×平台`。排序（priority）一律不动，跳过只是临时行为，
     // 冷却到期放一次半开探测，成功即恢复。

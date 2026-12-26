@@ -31,6 +31,7 @@ import { qualityFromBytes, meetsRequestedQuality } from '@/lib/quality-options'
 import type { QualityType } from '@/lib/types/music'
 import { judgeUpstreamPayload, readHeadBytes, mimeFromContainer, mimeFromAudioExt, extFromAudioMime } from '@/lib/server/audio-sniff'
 import { sourceHealth, isLikelyLocalNetworkFault, type ByteOutcome } from '@/lib/server/source-health'
+import { markFake } from '@/lib/server/source-fake-marks'
 import { createHeadAccumulator, matchKnownPlaceholder, observeCompleted } from '@/lib/server/audio-fingerprint'
 import {
   getLyricSidecarPath,
@@ -230,6 +231,15 @@ export function _resetAudioServeConfigForTest(): void {
 /** cacheKey → sha256 hex 字符串 */
 function hashKey(cacheKey: string): string {
   return crypto.createHash('sha256').update(cacheKey).digest('hex')
+}
+
+/**
+ * cacheKey（`${原始source}:${原始songmid}:${quality}`）→ 原始歌曲 uid（`source-songmid`）。
+ * 真实流量的假音频标记要按歌记住，跨平台换源时 cacheKey 的原始 uid 不变，正好当按歌键用。
+ */
+function songUidFromCacheKey(cacheKey: string): string | null {
+  const parts = cacheKey.split(':')
+  return parts.length >= 2 && parts[0] && parts[1] ? `${parts[0]}-${parts[1]}` : null
 }
 
 /** contentType → 扩展名（默认 .mp3） */
@@ -1083,10 +1093,9 @@ class AudioServe {
       if (fingerprint.verdict === 'placeholder') {
         // 记成 `fake`：这是"字节合法但内容是占位符"的唯一坏证据，要让它进冷却
         if (entry.provider && entry.platform) {
-          sourceHealth.recordByte(
-            entry.provider, entry.platform, 'fake',
-            `占位载荷：与 ${fingerprint.otherSong} 是同一份字节`
-          )
+          const reason = `占位载荷：与 ${fingerprint.otherSong} 是同一份字节`
+          sourceHealth.recordByte(entry.provider, entry.platform, 'fake', reason)
+          void markFake(entry.provider, entry.platform, reason, songUidFromCacheKey(cacheKey))
         }
         logger.warn(
           `[AudioServe] 占位载荷不落库: ${cacheKey} — 与 ${fingerprint.otherSong} 同一份字节（源 ${entry.provider ?? '未知'}）`
@@ -1214,7 +1223,13 @@ class AudioServe {
       const platform = (typeof resolved === 'string' ? null : resolved.platform) ?? cacheKey.split(':')[0] ?? null
       /** 字节段唯一能识破"有地址但播不了"的一段；provider 未知时无法归因，直接不记 */
       const recordByte = (outcome: ByteOutcome, reason?: string) => {
-        if (provider && platform) sourceHealth.recordByte(provider, platform, outcome, reason)
+        if (!provider || !platform) return
+        sourceHealth.recordByte(provider, platform, outcome, reason)
+        // 假音频/试听片段/占位载荷是字节级确定性证据：同步落一份持久标记（重启不丢，
+        // 建议层据此摘成员、按歌跳过、启动注入冷却）；truncated/http-error 不持久化
+        if (outcome === 'fake') {
+          void markFake(provider, platform, reason ?? '假音频', songUidFromCacheKey(cacheKey))
+        }
       }
       const reportBadLanes = async (reason: string) => {
         if (!entry.onBadLanes || usedLanes.length === 0) return
