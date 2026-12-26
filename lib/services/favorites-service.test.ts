@@ -13,17 +13,39 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-const { findFirst, count, getMusicInfoMapByIds } = vi.hoisted(() => ({
+const { findFirst, count, getMusicInfoMapByIds, queryRaw } = vi.hoisted(() => ({
   findFirst: vi.fn(),
   count: vi.fn(),
   getMusicInfoMapByIds: vi.fn(async () => new Map<string, unknown>()),
+  queryRaw: vi.fn(),
 }))
 
 vi.mock('../generated/prisma', () => ({
   PrismaClient: class {
     favorite = { findFirst, count }
   },
-  Prisma: {},
+  Prisma: {
+    // 只保留服务层用到的 sql 标签函数行为：把模板拼成可断言的 { text, values }。
+    // 嵌套的 Prisma.sql 片段（如 search 的 WHERE 条件）按原样展开，不当作普通参数。
+    sql: (strings: TemplateStringsArray, ...values: unknown[]) => {
+      let text = ''
+      const flat: unknown[] = []
+      strings.forEach((part, i) => {
+        text += part
+        if (i >= values.length) return
+        const value = values[i]
+        if (value && typeof value === 'object' && 'text' in value && Array.isArray((value as { values?: unknown }).values)) {
+          const nested = value as { text: string; values: unknown[] }
+          text += nested.text
+          flat.push(...nested.values)
+        } else {
+          text += '?'
+          flat.push(value)
+        }
+      })
+      return { text, values: flat }
+    },
+  },
 }))
 
 const { starItems, unstarItems, listFavorites } = vi.hoisted(() => ({
@@ -35,7 +57,7 @@ const { starItems, unstarItems, listFavorites } = vi.hoisted(() => ({
 vi.mock('../favorites', () => ({ starItems, unstarItems, listFavorites }))
 vi.mock('../db', () => ({
   // prisma 现由 lib/db 统一提供（本 service 不再自建客户端）
-  prisma: { favorite: { findFirst, count } },
+  prisma: { favorite: { findFirst, count }, $queryRaw: queryRaw },
   resolveMusicInfoById: vi.fn(),
   getMusicInfoMapByIds,
   getStorageSongmidForMusicInfo: vi.fn((mi: { source: string; songmid: string; hash?: string }) =>
@@ -215,5 +237,57 @@ describe('listFavoriteSongs 的 MusicInfo 反查', () => {
     expect(list.map(e => e.songId)).toEqual(['kg-FILEHASHAAA', 'tx-002NmjQb', 'kw-9999'])
     expect(list[2].musicInfo).toBeNull()
     expect(list[0].starredAt).toBe(rows[0].createdAt.toISOString())
+  })
+})
+
+describe('listFavoriteSongs 搜索', () => {
+  beforeEach(() => {
+    queryRaw.mockReset()
+    getMusicInfoMapByIds.mockReset().mockResolvedValue(new Map())
+    listFavorites.mockReset().mockResolvedValue([])
+    count.mockReset().mockResolvedValue(0)
+  })
+
+  it('有搜索词时走 SQL 全量搜索，按 query 大小写归一并在分页前计数', async () => {
+    const matched = {
+      id: 1, userId: 7, itemType: 'song', itemId: 'kw-1', source: 'kw',
+      name: null, singer: null, img: null, createdAt: new Date('2026-10-01T00:00:00Z'),
+    }
+    queryRaw
+      .mockResolvedValueOnce([matched])
+      .mockResolvedValueOnce([{ total: BigInt(3) }])
+
+    const { list, total } = await listFavoriteSongs(7, { limit: 100, offset: 20, query: '  周杰伦  ' })
+
+    expect(queryRaw).toHaveBeenCalledTimes(2)
+    const firstSql = queryRaw.mock.calls[0][0] as { text: string; values: unknown[] }
+    expect(firstSql.text).toContain('FROM "Favorite" f')
+    expect(firstSql.text).toContain('INNER JOIN "MusicInfo" m')
+    expect(firstSql.text).toContain('instr(lower(coalesce(m."name"')
+    expect(firstSql.text).toContain('LIMIT ? OFFSET ?')
+    // userId 在 WHERE 里，query 在 3 个匹配条件里，最后是 limit/offset
+    expect(firstSql.values).toEqual([7, '周杰伦', '周杰伦', '周杰伦', 100, 20])
+    const countSql = queryRaw.mock.calls[1][0] as { text: string }
+    expect(countSql.text).toContain('SELECT count(*) AS total')
+    expect(list).toHaveLength(1)
+    expect(list[0]).toMatchObject({ songId: 'kw-1', source: 'kw', starredAt: '2026-10-01T00:00:00.000Z' })
+    expect(total).toBe(3)
+    expect(listFavorites).not.toHaveBeenCalled()
+    expect(count).not.toHaveBeenCalled()
+  })
+
+  it('空白搜索词退回普通收藏列表，不查 SQL', async () => {
+    const rows = [{
+      id: 1, itemId: 'kw-1', source: 'kw', createdAt: new Date('2026-10-01T00:00:00Z'),
+    }]
+    listFavorites.mockResolvedValueOnce(rows as never)
+    count.mockResolvedValueOnce(1)
+
+    const { list, total } = await listFavoriteSongs(7, { query: '   ' })
+
+    expect(queryRaw).not.toHaveBeenCalled()
+    expect(listFavorites).toHaveBeenCalledWith(7, { itemType: 'song', limit: 200, offset: 0 })
+    expect(list).toHaveLength(1)
+    expect(total).toBe(1)
   })
 })

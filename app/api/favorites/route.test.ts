@@ -86,6 +86,26 @@ describe('GET /api/favorites', () => {
     expect(listFavoriteSongs).toHaveBeenCalledTimes(1)
     expect(listFavoriteAlbums).not.toHaveBeenCalled()
   })
+
+  it('透传去除首尾空白的搜索词及分页参数', async () => {
+    const query = new URLSearchParams({ q: '  周杰伦  ', limit: '50', offset: '100' })
+    await route.GET(new NextRequest(`http://localhost:3000/api/favorites?${query}`))
+
+    expect(listFavoriteSongs).toHaveBeenCalledWith(7, { limit: 50, offset: 100, query: '周杰伦' })
+  })
+
+  it('空白搜索词恢复普通收藏列表', async () => {
+    await route.GET(new NextRequest('http://localhost:3000/api/favorites?q=%20%20'))
+
+    expect(listFavoriteSongs).toHaveBeenCalledWith(7, { limit: 200, offset: 0 })
+  })
+
+  it('专辑分支忽略搜索词', async () => {
+    await route.GET(new NextRequest('http://localhost:3000/api/favorites?type=album&q=abc'))
+
+    expect(listFavoriteAlbums).toHaveBeenCalledWith(7, { limit: 200, offset: 0 })
+    expect(listFavoriteSongs).not.toHaveBeenCalled()
+  })
 })
 
 describe('POST /api/favorites', () => {

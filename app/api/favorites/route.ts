@@ -1,6 +1,6 @@
 /**
  * 收藏 API
- * GET    /api/favorites?type=song|album&limit=&offset=   收藏列表（type 缺省 song，旧客户端零改动）
+ * GET    /api/favorites?type=song|album&limit=&offset=&q=   收藏列表（type 缺省 song；q 仅对歌曲生效，按歌名/歌手/专辑搜索）
  * POST   /api/favorites  body {id, type?, source?, name?, singer?, img?}  收藏
  * DELETE /api/favorites?id=&type=&source=               取消收藏
  *
@@ -45,9 +45,10 @@ export async function GET(request: NextRequest) {
     const type = readType(params.get('type'))
     const limit = readIntParam(params.get('limit'), { def: 200, min: 1, max: 1000 })
     const offset = readIntParam(params.get('offset'), { def: 0, min: 0, max: 100000 })
+    const query = str(params.get('q'))
     const data = type === 'album'
       ? await listFavoriteAlbums(user.id, { limit, offset })
-      : await listFavoriteSongs(user.id, { limit, offset })
+      : await listFavoriteSongs(user.id, query ? { limit, offset, query } : { limit, offset })
     return createSuccessResponse(data)
   } catch (err) {
     const guard = authGuard(err)
